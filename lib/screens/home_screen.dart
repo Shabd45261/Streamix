@@ -1,0 +1,398 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../app_state.dart';
+import '../models.dart';
+import '../player_session.dart';
+import '../services/castle.dart';
+import '../services/feed_engine.dart';
+import '../services/fikfap.dart';
+import '../services/pornhat.dart';
+import '../services/redgifs.dart';
+import '../services/youtube.dart';
+import '../theme.dart';
+import '../widgets/common.dart';
+import '../widgets/media_actions.dart';
+import '../widgets/profile_switcher.dart';
+import '../widgets/stream_picker.dart';
+import 'channel_screen.dart';
+import 'detail_screen.dart';
+import 'player_screen.dart';
+import 'shorts_screen.dart';
+
+class HomeScreen extends StatefulWidget {
+  final VoidCallback onOpenSettings;
+  final VoidCallback onOpenSearch;
+  const HomeScreen({super.key, required this.onOpenSettings, required this.onOpenSearch});
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final _scroll = ScrollController();
+  bool loading = true;
+  bool collapsed = false;
+  List<MediaItem> hero = [];
+  List<_RowData> rows = [];
+  List<ShortItem> shorts = [];
+  String? error;
+
+  @override
+  void initState() {
+    super.initState();
+    _scroll.addListener(() {
+      final c = _scroll.offset > 40;
+      if (c != collapsed) setState(() => collapsed = c);
+    });
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      loading = true;
+      error = null;
+    });
+    final app = context.read<AppState>();
+    final profile = app.profile;
+    try {
+      if (profile == ProfileType.movies) {
+        final entries = CastleService.rows.entries.toList();
+        final lists = await Future.wait(entries.map((e) => CastleService.catalog(e.key)));
+        hero = lists.isNotEmpty ? lists.first.take(6).toList() : [];
+        final seen = hero.map((e) => e.id).toSet();
+        rows = [];
+        for (var i = 0; i < entries.length; i++) {
+          final filtered = lists[i].where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
+          seen.addAll(filtered.map((m) => m.id));
+          if (filtered.isNotEmpty) rows.add(_RowData(entries[i].value, filtered));
+        }
+        shorts = [];
+      } else if (profile == ProfileType.youtube) {
+        final categories = <String, Future<List<MediaItem>>>{
+          'Trending': YoutubeService.trending(),
+          'Music': YoutubeService.search('music videos'),
+          'Gaming': YoutubeService.search('gaming'),
+          'Tech': YoutubeService.search('technology'),
+          'Comedy': YoutubeService.search('comedy'),
+          'News': YoutubeService.search('news today'),
+          'Sports': YoutubeService.search('sports highlights'),
+          'Movies': YoutubeService.search('movie trailers'),
+          'Food': YoutubeService.search('food recipes'),
+          'Travel': YoutubeService.search('travel vlog'),
+        };
+        final settled = await Future.wait(categories.entries.map((e) async => MapEntry(e.key, await e.value)));
+        final results = {for (final e in settled) e.key: e.value};
+        hero = (results['Trending'] ?? []).take(8).toList();
+        final seen = hero.map((e) => e.id).toSet();
+        rows = [];
+        for (final e in results.entries) {
+          final filtered = e.value.where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
+          seen.addAll(filtered.map((m) => m.id));
+          if (filtered.isNotEmpty) rows.add(_RowData(e.key, filtered));
+        }
+        shorts = await YoutubeService.shortsFeed();
+        rows = await _rankRows('youtube', rows);
+      } else {
+        // Shorts feed (FikFap, with RedGifs fallback).
+        var feed = await FikfapService.feed(amount: 50);
+        if (feed.isEmpty) feed = await RedgifsService.feed();
+        shorts = feed;
+        final shortsMedia = feed
+            .map((s) => MediaItem(
+                  id: s.id,
+                  title: s.title,
+                  poster: s.thumbnail,
+                  backdrop: s.thumbnail,
+                  type: 'short',
+                  subtitle: s.channelName,
+                  channelName: s.channelName,
+                  channelAvatar: s.channelAvatar,
+                  channelId: s.channelId,
+                  streamUrl: s.streamUrl,
+                  duration: s.views,
+                ))
+            .toList();
+        // Normal videos: PornHat (same primary source as the old Kotlin app).
+        final entries = PornHatService.rows.entries.take(6).toList();
+        final lists = await Future.wait(entries.map((e) => PornHatService.list(e.key)));
+        rows = [];
+        final seenNormal = <String>{};
+        for (var i = 0; i < entries.length; i++) {
+          final filtered = lists[i].where((m) => seenNormal.add(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
+          if (filtered.isNotEmpty) rows.add(_RowData(entries[i].value, filtered));
+        }
+        if (rows.isEmpty) rows = _chunk(shortsMedia, 10, ['New', 'Trending', 'Popular', 'More', 'For You']);
+        rows = await _rankRows('adult', rows);
+        hero = (rows.isNotEmpty ? rows.first.items : shortsMedia).take(8).toList();
+      }
+    } catch (e) {
+      error = e.toString();
+    }
+    if (mounted) setState(() => loading = false);
+  }
+
+  /// Personalises rows with the on-device learning feed.
+  Future<List<_RowData>> _rankRows(String profileKey, List<_RowData> input) async {
+    await FeedEngine.instance.ensureLoaded();
+    final ranked = input
+        .map((r) => _RowData(r.title, FeedEngine.instance.rankMedia(profileKey, r.items)))
+        .toList();
+    if (FeedEngine.instance.hasHistory(profileKey)) {
+      final seen = <String>{};
+      final all = ranked.expand((r) => r.items).where((m) => seen.add(m.id)).toList();
+      final forYou = FeedEngine.instance.rankMedia(profileKey, all).take(18).toList();
+      if (forYou.isNotEmpty) ranked.insert(0, _RowData('For You', forYou));
+    }
+    return ranked;
+  }
+
+  List<_RowData> _chunk(List<MediaItem> all, int size, List<String> names) {
+    final out = <_RowData>[];
+    for (var i = 0; i < all.length && out.length < names.length; i += size) {
+      final part = all.skip(i).take(size).toList();
+      if (part.isNotEmpty) out.add(_RowData(names[out.length], part));
+    }
+    return out;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final profile = context.watch<AppState>().profile;
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: SafeArea(
+        bottom: false,
+        child: ListView(
+          controller: _scroll,
+          padding: const EdgeInsets.only(bottom: 120),
+          children: [
+            _header(profile),
+            if (loading) const SkeletonHome()
+            else if (error != null)
+              EmptyState(message: 'Could not load content.\n$error', onRetry: _load)
+            else ...[
+              if (hero.isNotEmpty) HeroCarousel(items: hero, onTap: _openMedia, onPlay: _openMedia),
+              if (profile == ProfileType.movies) ..._moviesLayout(profile) else ..._feedLayout(profile),
+              if (hero.isEmpty && rows.isEmpty) EmptyState(message: 'Nothing loaded. Pull to refresh.', onRetry: _load),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _header(ProfileType profile) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+      child: Row(children: [
+        const ProfileSwitcher(),
+        const SizedBox(width: 10),
+        Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            child: collapsed
+                ? const SizedBox.shrink()
+                : const Text('STREAMIX', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, letterSpacing: 2)),
+          ),
+          Row(children: [
+            Icon(
+              switch (profile) {
+                ProfileType.movies => Icons.movie_creation_outlined,
+                ProfileType.adult => Icons.local_fire_department_outlined,
+                ProfileType.youtube => Icons.smart_display_outlined,
+              },
+              size: 12,
+              color: AppColors.muted,
+            ),
+            const SizedBox(width: 4),
+            Text(profile.label, style: const TextStyle(fontSize: 10.5, color: AppColors.muted, letterSpacing: .4)),
+          ]),
+        ]),
+        const Spacer(),
+        IconButton(icon: const Icon(Icons.search_rounded), onPressed: widget.onOpenSearch),
+      ]),
+    );
+  }
+
+  List<Widget> _moviesLayout(ProfileType profile) {
+    final w = <Widget>[];
+    for (final row in rows) {
+      w.add(SectionTitle(row.title, action: 'See all', onAction: () => _openRow(row)));
+      w.add(_videoRow(row.items, posterCards: true));
+    }
+    return w;
+  }
+
+  List<Widget> _feedLayout(ProfileType profile) {
+    final w = <Widget>[];
+    var rowCount = 0;
+    for (final row in rows) {
+      w.add(SectionTitle(row.title, action: 'See all', onAction: () => _openRow(row)));
+      w.add(_videoRow(row.items));
+      rowCount++;
+      if (rowCount % 2 == 0 && shorts.isNotEmpty) {
+        w.add(SectionTitle('Shorts', action: 'Open', onAction: _openShorts));
+        w.add(_shortsRow());
+      }
+    }
+    if (shorts.isNotEmpty && rows.length < 3) {
+      w.add(SectionTitle('Shorts', action: 'Open', onAction: _openShorts));
+      w.add(_shortsRow());
+    }
+    return w;
+  }
+
+  Widget _videoRow(List<MediaItem> items, {bool posterCards = false}) {
+    return SizedBox(
+      height: posterCards ? 260 : 200,
+      child: ListView.separated(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        scrollDirection: Axis.horizontal,
+        itemCount: items.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 12),
+        itemBuilder: (_, i) => VideoCard(
+          item: items[i],
+          width: posterCards ? 130 : 250,
+          onTap: () => _openMedia(items[i]),
+          onChannelTap: items[i].channelId.isNotEmpty ? () => _openChannel(items[i]) : null,
+          onLongPress: () async {
+            final changed = await showMediaActions(context, items[i], source: 'home');
+            if (changed && mounted) _load();
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _shortsRow() {
+    return SizedBox(
+      height: 220,
+      child: ListView.separated(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        scrollDirection: Axis.horizontal,
+        itemCount: shorts.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 10),
+        itemBuilder: (_, i) => ShortCard(item: shorts[i], onTap: _openShorts, showViews: true),
+      ),
+    );
+  }
+
+  void _openRow(_RowData row) {
+    Navigator.push(context, MaterialPageRoute(builder: (_) => _RowListScreen(title: row.title, items: row.items)));
+  }
+
+  void _openShorts() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ShortsScreen(contextType: context.read<AppState>().profile == ProfileType.adult ? 'adult' : 'youtube'),
+      ),
+    );
+  }
+
+  void _openChannel(MediaItem m) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ChannelScreen(
+          channelId: m.channelId,
+          channelName: m.channelName,
+          channelAvatar: m.channelAvatar,
+          source: 'youtube',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openAdultVideo(MediaItem m) async {
+    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
+    final streams = await PornHatService.streams(m.id);
+    if (context.mounted) Navigator.pop(context);
+    if (streams.isEmpty) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No playable stream found for this video.')));
+      return;
+    }
+    if (!context.mounted) return;
+    StreamOption? picked;
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (ctx) => StreamPickerSheet(
+        title: 'Select stream',
+        direct: streams,
+        onPick: (s, all) {
+          picked = s;
+          Navigator.pop(ctx);
+        },
+      ),
+    );
+    if (picked == null || !context.mounted) return;
+    final choice = picked!;
+    await context.read<PlayerSession>().open(m, choice.url, headers: choice.headers, qualities: streams);
+    if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+  }
+
+  Future<void> _openMedia(MediaItem m) async {
+    if (m.isMovieLike) {
+      Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: m)));
+      return;
+    }
+    if (m.type == 'adult') {
+      await _openAdultVideo(m);
+      return;
+    }
+    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
+    var url = m.streamUrl;
+    if (url.isEmpty && m.id.isNotEmpty) url = await YoutubeService.streamUrl(m.id);
+    if (context.mounted) Navigator.pop(context);
+    if (url.isEmpty) {
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No playable stream found.')));
+      return;
+    }
+    if (!context.mounted) return;
+    final headers = url.contains('fikfap') || context.read<AppState>().profile == ProfileType.adult
+        ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
+        : <String, String>{};
+    await context.read<PlayerSession>().open(m, url, headers: headers);
+    if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+  }
+}
+
+class _RowData {
+  final String title;
+  final List<MediaItem> items;
+  _RowData(this.title, this.items);
+}
+
+class _RowListScreen extends StatelessWidget {
+  final String title;
+  final List<MediaItem> items;
+  const _RowListScreen({required this.title, required this.items});
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(title)),
+      body: GridView.builder(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 30),
+        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: 3,
+          childAspectRatio: 2 / 3.65,
+          mainAxisSpacing: 14,
+          crossAxisSpacing: 10,
+        ),
+        itemCount: items.length,
+        itemBuilder: (_, i) => VideoCard(
+          item: items[i],
+          width: double.infinity,
+          onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: items[i]))),
+        ),
+      ),
+    );
+  }
+}

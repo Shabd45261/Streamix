@@ -1,0 +1,866 @@
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'models.dart';
+import 'services/feed_engine.dart';
+
+enum ProfileType { movies, adult, youtube }
+
+extension ProfileTypeX on ProfileType {
+  String get label => switch (this) {
+        ProfileType.movies => 'Movies',
+        ProfileType.adult => 'Adult',
+        ProfileType.youtube => 'YouTube',
+      };
+  String get letter => label.substring(0, 1).toUpperCase();
+}
+
+ProfileType profileForContent(String type) {
+  if (type == 'adult') return ProfileType.adult;
+  if (type == 'youtube' || type == 'short' || type == 'channel') return ProfileType.youtube;
+  return ProfileType.movies;
+}
+
+/// Older builds labelled every vertical clip as "short". Use the media host
+/// to tell Adult shorts apart from YouTube shorts when migrating.
+ProfileType profileForHistory(HistoryEntry entry) {
+  final id = entry.id.toLowerCase();
+  final poster = entry.poster.toLowerCase();
+  final stream = entry.streamUrl.toLowerCase();
+  // Strong id signals first.
+  if (id.startsWith('tt') || id.startsWith('tmdb:')) return ProfileType.movies;
+  if (id.startsWith('http')) {
+    if (id.contains('youtube') || id.contains('youtu.be')) return ProfileType.youtube;
+    return ProfileType.adult;
+  }
+  if (entry.type == 'short') {
+    if (poster.contains('b-cdn') ||
+        poster.contains('fikfap') ||
+        poster.contains('redgifs') ||
+        stream.contains('fikfap') ||
+        RegExp(r'^\d+$').hasMatch(entry.id)) {
+      return ProfileType.adult;
+    }
+    return ProfileType.youtube;
+  }
+  return profileForContent(entry.type);
+}
+
+class HistoryEntry {
+  final String id;
+  final String title;
+  final String poster;
+  final String type;
+  final int watchedAt;
+  final String subtitle;
+  final String channelName;
+  final String channelId;
+  final String streamUrl;
+  final String channelAvatar;
+  final String views;
+  final String duration;
+  final bool isShort;
+  const HistoryEntry({
+    required this.id,
+    required this.title,
+    required this.poster,
+    required this.type,
+    required this.watchedAt,
+    this.subtitle = '',
+    this.channelName = '',
+    this.channelId = '',
+    this.streamUrl = '',
+    this.channelAvatar = '',
+    this.views = '',
+    this.duration = '',
+    this.isShort = false,
+  });
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'poster': poster,
+        'type': type,
+        'watchedAt': watchedAt,
+        'subtitle': subtitle,
+        'channelName': channelName,
+        'channelId': channelId,
+        'streamUrl': streamUrl,
+        'channelAvatar': channelAvatar,
+        'views': views,
+        'duration': duration,
+        'isShort': isShort,
+      };
+  factory HistoryEntry.fromJson(Map<String, dynamic> j) => HistoryEntry(
+        id: j['id'] ?? '',
+        title: j['title'] ?? '',
+        poster: j['poster'] ?? '',
+        type: j['type'] ?? '',
+        watchedAt: j['watchedAt'] ?? 0,
+        subtitle: j['subtitle'] ?? '',
+        channelName: j['channelName'] ?? '',
+        channelId: j['channelId'] ?? '',
+        streamUrl: j['streamUrl'] ?? '',
+        channelAvatar: j['channelAvatar'] ?? '',
+        views: j['views'] ?? '',
+        duration: j['duration'] ?? '',
+        isShort: j['isShort'] ?? (j['type'] == 'short'),
+      );
+}
+
+/// A lightweight saved media record used by Watchlist, Liked and collections.
+class SavedEntry {
+  final String id;
+  final String title;
+  final String poster;
+  final String type;
+  final String subtitle;
+  final String channelName;
+  final String channelId;
+  final int savedAt;
+  const SavedEntry({
+    required this.id,
+    required this.title,
+    this.poster = '',
+    this.type = 'movie',
+    this.subtitle = '',
+    this.channelName = '',
+    this.channelId = '',
+    this.savedAt = 0,
+  });
+
+  factory SavedEntry.fromHistory(HistoryEntry h) => SavedEntry(
+        id: h.id,
+        title: h.title,
+        poster: h.poster,
+        type: h.type,
+        subtitle: h.subtitle,
+        channelName: h.channelName,
+        channelId: h.channelId,
+        savedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+
+  factory SavedEntry.fromMedia(MediaItem m) => SavedEntry(
+        id: m.id,
+        title: m.title,
+        poster: m.poster.isNotEmpty ? m.poster : m.backdrop,
+        type: m.type,
+        subtitle: m.subtitle,
+        channelName: m.channelName,
+        channelId: m.channelId,
+        savedAt: DateTime.now().millisecondsSinceEpoch,
+      );
+
+  MediaItem toMedia() => MediaItem(
+        id: id,
+        title: title,
+        poster: poster,
+        backdrop: poster,
+        type: type,
+        subtitle: subtitle,
+        channelName: channelName,
+        channelId: channelId,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'poster': poster,
+        'type': type,
+        'subtitle': subtitle,
+        'channelName': channelName,
+        'channelId': channelId,
+        'savedAt': savedAt,
+      };
+  factory SavedEntry.fromJson(Map<String, dynamic> j) => SavedEntry(
+        id: j['id'] ?? '',
+        title: j['title'] ?? '',
+        poster: j['poster'] ?? '',
+        type: j['type'] ?? 'movie',
+        subtitle: j['subtitle'] ?? '',
+        channelName: j['channelName'] ?? '',
+        channelId: j['channelId'] ?? '',
+        savedAt: j['savedAt'] ?? 0,
+      );
+}
+
+/// Playback position for one title, used by Continue watching.
+class WatchEntry {
+  final String id;
+  final String title;
+  final String poster;
+  final String type;
+  final String subtitle;
+  final String channelName;
+  final String channelId;
+  final int positionMs;
+  final int durationMs;
+  final int updatedAt;
+  final String seasonLabel;
+  final String episodeTitle;
+  final int season;
+  final int episode;
+  final int nextSeason;
+  final int nextEpisode;
+  final String nextEpisodeTitle;
+
+  const WatchEntry({
+    required this.id,
+    required this.title,
+    this.poster = '',
+    this.type = 'movie',
+    this.subtitle = '',
+    this.channelName = '',
+    this.channelId = '',
+    this.positionMs = 0,
+    this.durationMs = 0,
+    this.updatedAt = 0,
+    this.seasonLabel = '',
+    this.episodeTitle = '',
+    this.season = 0,
+    this.episode = 0,
+    this.nextSeason = 0,
+    this.nextEpisode = 0,
+    this.nextEpisodeTitle = '',
+  });
+
+  bool get finished => durationMs > 0 && positionMs >= durationMs * 0.92;
+  bool get hasNextEpisode => nextSeason > 0 && nextEpisode > 0;
+  double get fraction => durationMs <= 0 ? 0 : (positionMs / durationMs).clamp(0.0, 1.0);
+  int get remainingMs => max(0, durationMs - positionMs);
+
+  String get remainingLabel {
+    if (durationMs <= 0) return '';
+    if (finished) return 'Finished';
+    final mins = (remainingMs / 60000).ceil();
+    if (mins >= 60) {
+      final h = mins ~/ 60;
+      final m = mins % 60;
+      return '${h}h ${m}m left';
+    }
+    return '${max(1, mins)} min left';
+  }
+
+  MediaItem toMedia() => MediaItem(
+        id: id,
+        title: title,
+        poster: poster,
+        backdrop: poster,
+        type: type,
+        subtitle: subtitle,
+        channelName: channelName,
+        channelId: channelId,
+      );
+
+  WatchEntry copyWith({int? positionMs, int? durationMs, int? updatedAt}) => WatchEntry(
+        id: id,
+        title: title,
+        poster: poster,
+        type: type,
+        subtitle: subtitle,
+        channelName: channelName,
+        channelId: channelId,
+        positionMs: positionMs ?? this.positionMs,
+        durationMs: durationMs ?? this.durationMs,
+        updatedAt: updatedAt ?? this.updatedAt,
+        seasonLabel: seasonLabel,
+        episodeTitle: episodeTitle,
+        season: season,
+        episode: episode,
+        nextSeason: nextSeason,
+        nextEpisode: nextEpisode,
+        nextEpisodeTitle: nextEpisodeTitle,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'title': title,
+        'poster': poster,
+        'type': type,
+        'subtitle': subtitle,
+        'channelName': channelName,
+        'channelId': channelId,
+        'positionMs': positionMs,
+        'durationMs': durationMs,
+        'updatedAt': updatedAt,
+        'seasonLabel': seasonLabel,
+        'episodeTitle': episodeTitle,
+        'season': season,
+        'episode': episode,
+        'nextSeason': nextSeason,
+        'nextEpisode': nextEpisode,
+        'nextEpisodeTitle': nextEpisodeTitle,
+      };
+
+  factory WatchEntry.fromJson(Map<String, dynamic> j) => WatchEntry(
+        id: j['id'] ?? '',
+        title: j['title'] ?? '',
+        poster: j['poster'] ?? '',
+        type: j['type'] ?? 'movie',
+        subtitle: j['subtitle'] ?? '',
+        channelName: j['channelName'] ?? '',
+        channelId: j['channelId'] ?? '',
+        positionMs: j['positionMs'] ?? 0,
+        durationMs: j['durationMs'] ?? 0,
+        updatedAt: j['updatedAt'] ?? 0,
+        seasonLabel: j['seasonLabel'] ?? '',
+        episodeTitle: j['episodeTitle'] ?? '',
+        season: j['season'] ?? 0,
+        episode: j['episode'] ?? 0,
+        nextSeason: j['nextSeason'] ?? 0,
+        nextEpisode: j['nextEpisode'] ?? 0,
+        nextEpisodeTitle: j['nextEpisodeTitle'] ?? '',
+      );
+}
+
+class AppState extends ChangeNotifier {
+  ProfileType profile = ProfileType.movies;
+  final Map<ProfileType, bool> hidden = {for (final p in ProfileType.values) p: false};
+
+  final Map<ProfileType, List<HistoryEntry>> _history = {};
+  final Map<ProfileType, Map<String, SavedEntry>> _liked = {};
+  final Map<ProfileType, Map<String, SavedEntry>> _watchlist = {};
+  final Map<ProfileType, Map<String, WatchEntry>> _progress = {};
+  final Map<ProfileType, List<String>> _recent = {};
+  final Map<ProfileType, Set<String>> _hiddenItems = {};
+  final Map<ProfileType, Set<String>> _hiddenChannels = {};
+  final Map<ProfileType, Set<String>> _subscriptions = {};
+  final Map<ProfileType, Map<String, List<SavedEntry>>> _collections = {};
+
+  bool historyPaused = false;
+  String _pin = '';
+  bool adultUnlocked = false;
+
+  bool showAd = false;
+  String adReason = 'launch';
+  DateTime lastAd = DateTime.fromMillisecondsSinceEpoch(0);
+  bool ready = false;
+  SharedPreferences? _sp;
+
+  List<HistoryEntry> get history => _history[profile] ?? const [];
+  Set<String> get liked => (_liked[profile] ?? const {}).keys.toSet();
+  List<SavedEntry> get likedEntries => (_liked[profile] ?? const {}).values.toList();
+  List<SavedEntry> get watchlist => (_watchlist[profile] ?? const {}).values.toList();
+  List<WatchEntry> get progress => (_progress[profile] ?? const {}).values.toList();
+  List<String> get recentSearches => _recent[profile] ?? const [];
+  bool get hasPin => _pin.isNotEmpty;
+
+  List<HistoryEntry> _historyFor(ProfileType p) => _history.putIfAbsent(p, () => []);
+  Map<String, SavedEntry> _likedFor(ProfileType p) => _liked.putIfAbsent(p, () => {});
+  Map<String, SavedEntry> _watchlistFor(ProfileType p) => _watchlist.putIfAbsent(p, () => {});
+  Map<String, WatchEntry> _progressFor(ProfileType p) => _progress.putIfAbsent(p, () => {});
+  List<String> _recentFor(ProfileType p) => _recent.putIfAbsent(p, () => []);
+  Set<String> _hiddenItemsFor(ProfileType p) => _hiddenItems.putIfAbsent(p, () => {});
+  Set<String> _hiddenChannelsFor(ProfileType p) => _hiddenChannels.putIfAbsent(p, () => {});
+  Set<String> _subscriptionsFor(ProfileType p) => _subscriptions.putIfAbsent(p, () => {});
+  Map<String, List<SavedEntry>> _collectionsFor(ProfileType p) => _collections.putIfAbsent(p, () => {});
+
+  Future<void> init() async {
+    if (ready) return;
+    final sp = await SharedPreferences.getInstance();
+    _sp = sp;
+    final p = sp.getString('profile');
+    profile = ProfileType.values.firstWhere((e) => e.name == p, orElse: () => ProfileType.movies);
+    for (final e in ProfileType.values) {
+      hidden[e] = sp.getBool('hide_${e.name}') ?? false;
+      _loadProfile(sp, e);
+    }
+    historyPaused = sp.getBool('history_paused') ?? false;
+    _pin = sp.getString('adult_pin') ?? '';
+    _migrateLegacy(sp);
+    ready = true;
+    notifyListeners();
+    // One compulsory ad per app launch. It is hidden until the app is ready.
+    triggerAd('launch');
+  }
+
+  void _loadProfile(SharedPreferences sp, ProfileType p) {
+    try {
+      final h = sp.getString('history_${p.name}');
+      if (h != null) {
+        _history[p] = (json.decode(h) as List).map((e) => HistoryEntry.fromJson(Map<String, dynamic>.from(e))).toList();
+      }
+      final l = sp.getString('liked_${p.name}');
+      if (l != null) {
+        _liked[p] = {for (final e in (json.decode(l) as List)) SavedEntry.fromJson(Map<String, dynamic>.from(e)).id: SavedEntry.fromJson(Map<String, dynamic>.from(e))};
+      }
+      final w = sp.getString('watchlist_${p.name}');
+      if (w != null) {
+        _watchlist[p] = {for (final e in (json.decode(w) as List)) SavedEntry.fromJson(Map<String, dynamic>.from(e)).id: SavedEntry.fromJson(Map<String, dynamic>.from(e))};
+      }
+      final pr = sp.getString('progress_${p.name}');
+      if (pr != null) {
+        _progress[p] = {for (final e in (json.decode(pr) as List)) WatchEntry.fromJson(Map<String, dynamic>.from(e)).id: WatchEntry.fromJson(Map<String, dynamic>.from(e))};
+      }
+      final r = sp.getString('recent_${p.name}');
+      if (r != null) _recent[p] = (json.decode(r) as List).map((e) => e.toString()).toList();
+      _hiddenItems[p] = (sp.getStringList('hidden_items_${p.name}') ?? []).toSet();
+      _hiddenChannels[p] = (sp.getStringList('hidden_channels_${p.name}') ?? []).toSet();
+      _subscriptions[p] = (sp.getStringList('subscriptions_${p.name}') ?? []).toSet();
+      final c = sp.getString('collections_${p.name}');
+      if (c != null) {
+        final decoded = json.decode(c) as Map;
+        _collections[p] = {
+          for (final e in decoded.entries)
+            e.key.toString(): (e.value as List).map((x) => SavedEntry.fromJson(Map<String, dynamic>.from(x))).toList(),
+        };
+      }
+    } catch (_) {}
+  }
+
+  /// Old builds stored one global history/liked list. v2 moved it into the
+  /// selected profile; v3 splits it by content type so movie history can no
+  /// longer leak into the YouTube or Adult libraries.
+  void _migrateLegacy(SharedPreferences sp) {
+    var changed = false;
+    try {
+      if (sp.getBool('profiles_migrated_v2') != true) {
+        final h = sp.getString('history');
+        if (h != null && (_history[profile]?.isEmpty ?? true)) {
+          _history[profile] = (json.decode(h) as List).map((e) => HistoryEntry.fromJson(Map<String, dynamic>.from(e))).toList();
+        }
+        final l = sp.getStringList('liked');
+        if (l != null && (_liked[profile]?.isEmpty ?? true)) {
+          _liked[profile] = {for (final id in l) id: SavedEntry(id: id, title: id, savedAt: DateTime.now().millisecondsSinceEpoch)};
+        }
+        sp.setBool('profiles_migrated_v2', true);
+        changed = true;
+      }
+      // v3: re-import the old global history once, into the right profiles.
+      if (sp.getBool('profiles_migrated_v3') != true) {
+        final h = sp.getString('history');
+        if (h != null) {
+          try {
+            for (final raw in json.decode(h) as List) {
+              final entry = HistoryEntry.fromJson(Map<String, dynamic>.from(raw));
+              if (entry.id.isEmpty) continue;
+              final list = _historyFor(profileForHistory(entry));
+              if (!list.any((e) => e.id == entry.id)) list.add(entry);
+            }
+          } catch (_) {}
+        }
+        sp.setBool('profiles_migrated_v3', true);
+        changed = true;
+      }
+      // v4: move anything saved under the wrong profile to its real one.
+      // This keeps Adult shorts out of the YouTube library (and vice versa).
+      if (sp.getBool('profiles_migrated_v5') != true) {
+        for (final p in ProfileType.values) {
+          final movedHistory = <HistoryEntry>[];
+          _history[p]?.removeWhere((e) {
+            final target = profileForHistory(e);
+            if (target == p) return false;
+            movedHistory.add(e);
+            return true;
+          });
+          for (final e in movedHistory) {
+            final list = _historyFor(profileForHistory(e));
+            if (!list.any((x) => x.id == e.id)) list.add(e);
+          }
+
+          final movedProgress = <WatchEntry>[];
+          _progress[p]?.removeWhere((_, e) {
+            if (profileForContent(e.type) == p) return false;
+            movedProgress.add(e);
+            return true;
+          });
+          for (final e in movedProgress) {
+            _progressFor(profileForContent(e.type))[e.id] = e;
+          }
+
+          final movedLiked = <SavedEntry>[];
+          _liked[p]?.removeWhere((_, e) {
+            if (e.type.isEmpty || profileForContent(e.type) == p) return false;
+            movedLiked.add(e);
+            return true;
+          });
+          for (final e in movedLiked) {
+            _likedFor(profileForContent(e.type))[e.id] = e;
+          }
+
+          final movedWatchlist = <SavedEntry>[];
+          _watchlist[p]?.removeWhere((_, e) {
+            if (e.type.isEmpty || profileForContent(e.type) == p) return false;
+            movedWatchlist.add(e);
+            return true;
+          });
+          for (final e in movedWatchlist) {
+            _watchlistFor(profileForContent(e.type))[e.id] = e;
+          }
+        }
+        // Recovery: an earlier migration could have dropped movie history
+        // instead of moving it. Re-import only when Movies is still empty.
+        if (_history[ProfileType.movies]?.isEmpty ?? true) {
+          final h = sp.getString('history');
+          if (h != null) {
+            try {
+              for (final raw in json.decode(h) as List) {
+                final entry = HistoryEntry.fromJson(Map<String, dynamic>.from(raw));
+                if (profileForHistory(entry) != ProfileType.movies) continue;
+                final list = _historyFor(ProfileType.movies);
+                if (!list.any((e) => e.id == entry.id)) list.add(entry);
+              }
+            } catch (_) {}
+          }
+        }
+        for (final p in ProfileType.values) {
+          _history[p]?.sort((a, b) => b.watchedAt.compareTo(a.watchedAt));
+        }
+        sp.setBool('profiles_migrated_v5', true);
+        changed = true;
+      }
+      if (changed) _saveAll();
+    } catch (_) {}
+  }
+
+  Future<void> _saveAll() async {
+    for (final p in ProfileType.values) {
+      await _saveHistory(p);
+      await _saveLiked(p);
+      await _saveWatchlist(p);
+      await _saveProgress(p);
+      await _saveRecent(p);
+    }
+  }
+
+  Future<void> _saveHistory(ProfileType p) async => _sp?.setString('history_${p.name}', json.encode((_history[p] ?? []).map((e) => e.toJson()).toList()));
+  Future<void> _saveLiked(ProfileType p) async => _sp?.setString('liked_${p.name}', json.encode((_liked[p] ?? {}).values.map((e) => e.toJson()).toList()));
+  Future<void> _saveWatchlist(ProfileType p) async => _sp?.setString('watchlist_${p.name}', json.encode((_watchlist[p] ?? {}).values.map((e) => e.toJson()).toList()));
+  Future<void> _saveProgress(ProfileType p) async => _sp?.setString('progress_${p.name}', json.encode((_progress[p] ?? {}).values.map((e) => e.toJson()).toList()));
+  Future<void> _saveRecent(ProfileType p) async => _sp?.setString('recent_${p.name}', json.encode(_recent[p] ?? []));
+  Future<void> _saveHidden(ProfileType p) async {
+    await _sp?.setStringList('hidden_items_${p.name}', (_hiddenItems[p] ?? <String>{}).toList());
+    await _sp?.setStringList('hidden_channels_${p.name}', (_hiddenChannels[p] ?? <String>{}).toList());
+  }
+
+  Future<void> _saveSubscriptions(ProfileType p) async => _sp?.setStringList('subscriptions_${p.name}', (_subscriptions[p] ?? <String>{}).toList());
+  Future<void> _saveCollections(ProfileType p) async => _sp?.setString(
+        'collections_${p.name}',
+        json.encode({for (final e in (_collections[p] ?? {}).entries) e.key: e.value.map((x) => x.toJson()).toList()}),
+      );
+
+  Future<void> setProfile(ProfileType p) async {
+    if (p == profile) return;
+    if (profile == ProfileType.adult) adultUnlocked = false;
+    profile = p;
+    await _sp?.setString('profile', p.name);
+    notifyListeners();
+    triggerAd('profile_change');
+  }
+
+  Future<void> setHidden(ProfileType p, bool v) async {
+    hidden[p] = v;
+    await _sp?.setBool('hide_${p.name}', v);
+    if (hidden[profile] == true) {
+      profile = ProfileType.values.firstWhere((e) => hidden[e] != true, orElse: () => ProfileType.movies);
+      await _sp?.setString('profile', profile.name);
+    }
+    notifyListeners();
+  }
+
+  void triggerAd(String reason) {
+    adReason = reason;
+    showAd = true;
+    lastAd = DateTime.now();
+    notifyListeners();
+  }
+
+  void maybeIntervalAd() {
+    if (showAd) return;
+    // lastAd starts at the Unix epoch; don't treat that as "15 minutes ago".
+    if (lastAd.year < 2000) return;
+    if (DateTime.now().difference(lastAd).inMinutes >= 15) triggerAd('interval');
+  }
+
+  void closeAd() {
+    showAd = false;
+    notifyListeners();
+  }
+
+  List<ProfileType> get visibleProfiles => ProfileType.values.where((p) => hidden[p] != true).toList();
+
+  void cycleProfile(int direction) {
+    final list = visibleProfiles;
+    if (list.isEmpty) return;
+    final i = list.indexOf(profile);
+    final next = list[(i + direction) % list.length];
+    setProfile(next);
+  }
+
+  // ---------------------------------------------------------------- history
+
+  Future<void> addHistory(HistoryEntry e, {ProfileType? forProfile}) async {
+    if (historyPaused) return;
+    final p = forProfile ?? profile;
+    final list = _historyFor(p);
+    list.removeWhere((h) => h.id == e.id);
+    list.insert(0, e);
+    if (list.length > 150) list.removeRange(150, list.length);
+    await _saveHistory(p);
+    notifyListeners();
+  }
+
+  Future<void> removeHistory(String id) async {
+    _historyFor(profile).removeWhere((h) => h.id == id);
+    _progressFor(profile).remove(id);
+    await _saveHistory(profile);
+    await _saveProgress(profile);
+    notifyListeners();
+  }
+
+  Future<void> clearHistory() async {
+    _historyFor(profile).clear();
+    _progressFor(profile).clear();
+    await _saveHistory(profile);
+    await _saveProgress(profile);
+    notifyListeners();
+  }
+
+  Future<void> setHistoryPaused(bool value) async {
+    historyPaused = value;
+    await _sp?.setBool('history_paused', value);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- progress
+
+  Future<void> saveProgress({
+    required MediaItem item,
+    required Duration position,
+    required Duration duration,
+    EpisodeItem? episode,
+  }) async {
+    if (historyPaused || duration.inMilliseconds <= 0) return;
+    final p = profileForContent(item.type);
+    EpisodeItem? next;
+    if (episode != null && item.episodes.isNotEmpty) {
+      final idx = item.episodes.indexWhere((e) => e.season == episode.season && e.episode == episode.episode);
+      if (idx >= 0 && idx + 1 < item.episodes.length) next = item.episodes[idx + 1];
+    }
+    final entry = WatchEntry(
+      id: item.id,
+      title: item.title,
+      poster: item.poster.isNotEmpty ? item.poster : item.backdrop,
+      type: item.type,
+      subtitle: item.subtitle,
+      channelName: item.channelName,
+      channelId: item.channelId,
+      positionMs: position.inMilliseconds,
+      durationMs: duration.inMilliseconds,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+      seasonLabel: episode != null ? 'S${episode.season} E${episode.episode}' : '',
+      episodeTitle: episode?.title ?? '',
+      season: episode?.season ?? 0,
+      episode: episode?.episode ?? 0,
+      nextSeason: next?.season ?? 0,
+      nextEpisode: next?.episode ?? 0,
+      nextEpisodeTitle: next?.title ?? '',
+    );
+    final map = _progressFor(p);
+    final previous = map[item.id];
+    map[item.id] = entry;
+    await _saveProgress(p);
+    final material = previous == null ||
+        previous.finished != entry.finished ||
+        previous.season != entry.season ||
+        previous.episode != entry.episode ||
+        (entry.positionMs - previous.positionMs).abs() >= 10000;
+    if (material) notifyListeners();
+  }
+
+  WatchEntry? progressFor(String id) => _progressFor(profile)[id];
+
+  Future<void> removeProgress(String id) async {
+    _progressFor(profile).remove(id);
+    await _saveProgress(profile);
+    notifyListeners();
+  }
+
+  Future<void> markWatched(MediaItem item) async {
+    final p = profileForContent(item.type);
+    _progressFor(p)[item.id] = WatchEntry(
+      id: item.id,
+      title: item.title,
+      poster: item.poster.isNotEmpty ? item.poster : item.backdrop,
+      type: item.type,
+      subtitle: item.subtitle,
+      channelName: item.channelName,
+      channelId: item.channelId,
+      positionMs: 1,
+      durationMs: 1,
+      updatedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    await _saveProgress(p);
+    notifyListeners();
+  }
+
+  Future<void> markUnwatched(String id) async {
+    for (final p in ProfileType.values) {
+      if (_progress[p]?.containsKey(id) == true) {
+        _progress[p]!.remove(id);
+        await _saveProgress(p);
+      }
+    }
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- saved
+
+  Future<void> toggleLiked(String id, {SavedEntry? entry}) async {
+    final map = _likedFor(profile);
+    if (map.containsKey(id)) {
+      map.remove(id);
+    } else {
+      map[id] = entry ?? SavedEntry(id: id, title: id, savedAt: DateTime.now().millisecondsSinceEpoch);
+    }
+    await _saveLiked(profile);
+    notifyListeners();
+  }
+
+  bool isLiked(String id) => _likedFor(profile).containsKey(id);
+
+  Future<void> addToWatchlist(SavedEntry entry) async {
+    _watchlistFor(profile)[entry.id] = entry;
+    await _saveWatchlist(profile);
+    notifyListeners();
+  }
+
+  Future<void> removeFromWatchlist(String id) async {
+    _watchlistFor(profile).remove(id);
+    await _saveWatchlist(profile);
+    notifyListeners();
+  }
+
+  bool inWatchlist(String id) => _watchlistFor(profile).containsKey(id);
+
+  Future<void> toggleWatchlist(SavedEntry entry) async {
+    final map = _watchlistFor(profile);
+    if (map.containsKey(entry.id)) {
+      map.remove(entry.id);
+    } else {
+      map[entry.id] = entry;
+    }
+    await _saveWatchlist(profile);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- recent
+
+  Future<void> addRecentSearch(String query) async {
+    final q = query.trim();
+    if (q.isEmpty) return;
+    final list = _recentFor(profile);
+    list.removeWhere((e) => e.toLowerCase() == q.toLowerCase());
+    list.insert(0, q);
+    if (list.length > 10) list.removeRange(10, list.length);
+    await _saveRecent(profile);
+    notifyListeners();
+  }
+
+  Future<void> clearRecentSearches() async {
+    _recentFor(profile).clear();
+    await _saveRecent(profile);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- hiding
+
+  bool isHiddenItem(String id) => _hiddenItemsFor(profile).contains(id);
+  bool isHiddenChannel(String id) => id.isNotEmpty && _hiddenChannelsFor(profile).contains(id);
+
+  Future<void> hideItem(String id) async {
+    _hiddenItemsFor(profile).add(id);
+    await _saveHidden(profile);
+    notifyListeners();
+  }
+
+  Future<void> hideChannel(String id) async {
+    if (id.isEmpty) return;
+    _hiddenChannelsFor(profile).add(id);
+    await _saveHidden(profile);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- channels
+
+  bool isSubscribed(String channelId) => channelId.isNotEmpty && _subscriptionsFor(profile).contains(channelId);
+
+  Future<void> toggleSubscription(String channelId) async {
+    if (channelId.isEmpty) return;
+    final set = _subscriptionsFor(profile);
+    if (!set.add(channelId)) set.remove(channelId);
+    await _saveSubscriptions(profile);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- collections
+
+  List<String> get collectionNames => (_collections[profile] ?? {}).keys.toList();
+
+  Future<void> addToCollection(String name, SavedEntry entry) async {
+    final map = _collectionsFor(profile);
+    final list = map.putIfAbsent(name, () => []);
+    list.removeWhere((e) => e.id == entry.id);
+    list.insert(0, entry);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  Future<void> createCollection(String name) async {
+    _collectionsFor(profile).putIfAbsent(name, () => []);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  List<SavedEntry> collectionEntries(String name) => _collectionsFor(profile)[name] ?? const [];
+
+  Future<void> removeFromCollection(String name, String id) async {
+    _collectionsFor(profile)[name]?.removeWhere((e) => e.id == id);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  // ---------------------------------------------------------------- privacy
+
+  Future<void> setPin(String pin) async {
+    _pin = pin;
+    await _sp?.setString('adult_pin', pin);
+    notifyListeners();
+  }
+
+  bool verifyPin(String pin) => _pin.isNotEmpty && pin == _pin;
+
+  void unlockAdult() {
+    adultUnlocked = true;
+    notifyListeners();
+  }
+
+  void lockAdult() {
+    adultUnlocked = false;
+    notifyListeners();
+  }
+
+  Future<void> clearEverything(ProfileType p) async {
+    _history[p]?.clear();
+    _liked[p]?.clear();
+    _watchlist[p]?.clear();
+    _progress[p]?.clear();
+    _recent[p]?.clear();
+    _hiddenItems[p]?.clear();
+    _hiddenChannels[p]?.clear();
+    _subscriptions[p]?.clear();
+    _collections[p]?.clear();
+    await _saveHistory(p);
+    await _saveLiked(p);
+    await _saveWatchlist(p);
+    await _saveProgress(p);
+    await _saveRecent(p);
+    await _saveHidden(p);
+    await _saveSubscriptions(p);
+    await _saveCollections(p);
+    FeedEngine.instance.clearProfile(p.name);
+    notifyListeners();
+  }
+}

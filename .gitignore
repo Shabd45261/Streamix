@@ -1,27 +1,59 @@
-# Project-wide ignore rules
-*.iml
-.gradle
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-build/
-*/build/
-/captures
-.externalNativeBuild
-.cxx
-local.properties
-# *.apk
-*.ap_
-*.dex
+# Miscellaneous
 *.class
-bin/
-gen/
-# Ignore the apk folder if we don't want it in the repo (user asked for it in releases)
-apk/old/
-# apk/
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Local signing / SDK configuration (never commit these)
+/android/key.properties
+/android/release.jks
+/android/local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# Temporary build logs
+/final*.txt
+/_*.dart
+

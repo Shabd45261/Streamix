@@ -1,0 +1,498 @@
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:shimmer/shimmer.dart';
+import '../models.dart';
+import '../theme.dart';
+
+class NetImage extends StatelessWidget {
+  final String url;
+  final BoxFit fit;
+  final double? width;
+  final double? height;
+  final IconData fallback;
+  final Map<String, String>? headers;
+  const NetImage(this.url, {super.key, this.fit = BoxFit.cover, this.width, this.height, this.fallback = Icons.movie_outlined, this.headers});
+  @override
+  Widget build(BuildContext context) {
+    if (url.isEmpty) return _fb();
+    final h = headers ??
+        (url.contains('fikfap') || url.contains('bcdn') || url.contains('b-cdn') || url.contains('redgifs')
+            ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com', 'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36'}
+            : null);
+    return CachedNetworkImage(
+      imageUrl: url,
+      fit: fit,
+      width: width,
+      height: height,
+      httpHeaders: h,
+      fadeInDuration: const Duration(milliseconds: 180),
+      placeholder: (_, __) => ShimmerBox(width: width, height: height),
+      errorWidget: (_, __, ___) => _fb(),
+    );
+  }
+
+  Widget _fb() => Container(
+        width: width,
+        height: height,
+        color: AppColors.surface2,
+        alignment: Alignment.center,
+        child: Icon(fallback, color: AppColors.muted, size: 28),
+      );
+}
+
+class ShimmerBox extends StatelessWidget {
+  final double? width;
+  final double? height;
+  final double radius;
+  const ShimmerBox({super.key, this.width, this.height, this.radius = 12});
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(radius),
+      child: Shimmer.fromColors(
+        baseColor: AppColors.surface2,
+        highlightColor: const Color(0xFF2B2B35),
+        child: Container(width: width ?? double.infinity, height: height ?? double.infinity, color: AppColors.surface2),
+      ),
+    );
+  }
+}
+
+class Avatar extends StatelessWidget {
+  final String url;
+  final String name;
+  final double radius;
+  const Avatar({super.key, required this.url, required this.name, this.radius = 16});
+  @override
+  Widget build(BuildContext context) {
+    final initial = name.replaceFirst('@', '').trim();
+    final headers = (url.contains('fikfap') || url.contains('bcdn') || url.contains('b-cdn') || url.contains('redgifs'))
+        ? const {
+            'Referer': 'https://fikfap.com/',
+            'Origin': 'https://fikfap.com',
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+          }
+        : null;
+    return CircleAvatar(
+      radius: radius,
+      backgroundColor: AppColors.surface2,
+      backgroundImage: url.isNotEmpty ? CachedNetworkImageProvider(url, headers: headers) : null,
+      onBackgroundImageError: url.isNotEmpty ? (_, __) {} : null,
+      child: Text(
+        initial.isNotEmpty ? initial[0].toUpperCase() : '?',
+        style: TextStyle(fontSize: radius * .8, fontWeight: FontWeight.w700, color: AppColors.text),
+      ),
+    );
+  }
+}
+
+class SectionTitle extends StatelessWidget {
+  final String title;
+  final String? action;
+  final VoidCallback? onAction;
+  const SectionTitle(this.title, {super.key, this.action, this.onAction});
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 22, 10, 10),
+      child: Row(
+        children: [
+          Expanded(child: Text(title, style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w800))),
+          if (action != null)
+            TextButton(
+              onPressed: onAction,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Text(action!, style: const TextStyle(color: AppColors.muted, fontSize: 12.5)),
+                const Icon(Icons.chevron_right, size: 18, color: AppColors.muted),
+              ]),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class RatingChip extends StatelessWidget {
+  final String rating;
+  const RatingChip({super.key, required this.rating});
+  @override
+  Widget build(BuildContext context) {
+    if (rating.isEmpty) return const SizedBox.shrink();
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+      decoration: BoxDecoration(color: AppColors.surface2, borderRadius: BorderRadius.circular(999)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        const Icon(Icons.star_rounded, size: 12, color: Color(0xFFFFC857)),
+        const SizedBox(width: 3),
+        Text(rating, style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700)),
+      ]),
+    );
+  }
+}
+
+/// YouTube-style video card. Movie/series cards use 2:3 posters,
+/// YouTube items use 16:9 thumbnails.
+class VideoCard extends StatelessWidget {
+  final MediaItem item;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+  final VoidCallback? onChannelTap;
+  final double width;
+  final double? progress;
+  const VideoCard({super.key, required this.item, required this.onTap, this.onLongPress, this.onChannelTap, this.width = 270, this.progress});
+  @override
+  Widget build(BuildContext context) {
+    final poster = item.isMovieLike;
+    final isYt = item.type == 'youtube' || item.type == 'short';
+    return PressableScale(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: SizedBox(
+        width: width,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Hero(
+              tag: 'media-${item.id}-${item.type}',
+              child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: AspectRatio(
+                aspectRatio: poster ? 2 / 3 : 16 / 9,
+                child: Stack(fit: StackFit.expand, children: [
+                  NetImage(item.poster.isNotEmpty ? item.poster : item.backdrop, fit: BoxFit.cover),
+                  if (isYt)
+                    const Positioned(
+                      left: 8,
+                      top: 8,
+                      child: _Badge(text: 'YT'),
+                    ),
+                  if (item.duration.isNotEmpty && !poster)
+                    Positioned(
+                      right: 6,
+                      bottom: 6,
+                      child: _Badge(text: item.duration),
+                    ),
+                  if (progress != null && progress! > 0)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: LinearProgressIndicator(value: progress, minHeight: 3, backgroundColor: Colors.black45, color: AppColors.accent),
+                    ),
+                ]),
+              ),
+            )),
+            const SizedBox(height: 8),
+            if (isYt)
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                _channelTap(Avatar(url: item.channelAvatar, name: item.channelName, radius: 15)),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13, height: 1.25)),
+                    const SizedBox(height: 2),
+                    _channelTap(Text(
+                      [item.channelName, item.views, item.uploaded].where((e) => e.isNotEmpty).join(' • '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: AppColors.muted, fontSize: 11),
+                    )),
+                  ]),
+                ),
+              ])
+            else
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13, height: 1.25)),
+                const SizedBox(height: 4),
+                Row(children: [
+                  if (item.rating.isNotEmpty) RatingChip(rating: item.rating),
+                  if (item.rating.isNotEmpty) const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      [item.subtitle, item.type == 'series' ? 'Series' : 'Movie'].where((e) => e.isNotEmpty).join(' • '),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: AppColors.muted, fontSize: 11),
+                    ),
+                  ),
+                ]),
+              ]),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _channelTap(Widget child) {
+    if (onChannelTap == null) return child;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onChannelTap,
+      child: child,
+    );
+  }
+}
+
+/// Scales a card slightly while pressed and adds a haptic buzz for long-press.
+class PressableScale extends StatefulWidget {
+  final Widget child;
+  final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
+  const PressableScale({super.key, required this.child, this.onTap, this.onLongPress});
+
+  @override
+  State<PressableScale> createState() => _PressableScaleState();
+}
+
+class _PressableScaleState extends State<PressableScale> {
+  bool _pressed = false;
+
+  void _setPressed(bool value) {
+    if (_pressed == value || !mounted) return;
+    setState(() => _pressed = value);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: (_) => _setPressed(true),
+      onTapCancel: () => _setPressed(false),
+      onTapUp: (_) => _setPressed(false),
+      onTap: widget.onTap,
+      onLongPress: widget.onLongPress == null
+          ? null
+          : () {
+              HapticFeedback.mediumImpact();
+              widget.onLongPress!();
+            },
+      onLongPressEnd: widget.onLongPress == null ? null : (_) => _setPressed(false),
+      child: AnimatedScale(
+        scale: _pressed ? 1.03 : 1,
+        duration: const Duration(milliseconds: 120),
+        curve: Curves.easeOut,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _Badge extends StatelessWidget {
+  final String text;
+  const _Badge({required this.text});
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      decoration: BoxDecoration(color: Colors.black.withValues(alpha: .72), borderRadius: BorderRadius.circular(5)),
+      child: Text(text, style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: .4)),
+    );
+  }
+}
+
+/// Vertical 9:16 shorts card.
+class ShortCard extends StatelessWidget {
+  final ShortItem item;
+  final VoidCallback onTap;
+  final double width;
+  final bool showViews;
+  const ShortCard({super.key, required this.item, required this.onTap, this.width = 130, this.showViews = false});
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: SizedBox(
+        width: width,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: Stack(fit: StackFit.expand, children: [
+            AspectRatio(aspectRatio: 9 / 16, child: NetImage(item.thumbnail, fallback: Icons.play_circle_outline)),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87], stops: [.5, 1]),
+              ),
+            ),
+            Positioned(
+              left: 10,
+              right: 10,
+              bottom: 10,
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, height: 1.2)),
+                const SizedBox(height: 5),
+                Row(children: [
+                  Avatar(url: item.channelAvatar, name: item.channelName, radius: 8),
+                  const SizedBox(width: 5),
+                  Expanded(child: Text(item.channelName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: AppColors.muted))),
+                ]),
+                if (showViews && item.views.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(item.views, style: const TextStyle(fontSize: 9.5, color: AppColors.muted)),
+                ],
+              ]),
+            ),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// Material 3 multi-browse carousel hero.
+class HeroCarousel extends StatelessWidget {
+  final List<MediaItem> items;
+  final void Function(MediaItem) onTap;
+  final void Function(MediaItem)? onPlay;
+  final double height;
+  const HeroCarousel({super.key, required this.items, required this.onTap, this.onPlay, this.height = 330});
+
+  @override
+  Widget build(BuildContext context) {
+    if (items.isEmpty) return const SizedBox.shrink();
+    return SizedBox(
+      height: height,
+      child: CarouselView.weighted(
+        flexWeights: const [7, 2],
+        onTap: (i) => onTap(items[i]),
+        children: [
+          for (final item in items)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 3),
+              child: _HeroCard(item: item, onTap: () => onTap(item), onPlay: () => (onPlay ?? onTap)(item)),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HeroCard extends StatelessWidget {
+  final MediaItem item;
+  final VoidCallback onTap;
+  final VoidCallback onPlay;
+  const _HeroCard({required this.item, required this.onTap, required this.onPlay});
+  @override
+  Widget build(BuildContext context) {
+    final isYt = item.type == 'youtube' || item.type == 'short';
+    return GestureDetector(
+      onTap: onTap,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(22),
+        child: Stack(fit: StackFit.expand, children: [
+          NetImage(item.backdrop.isNotEmpty ? item.backdrop : item.poster, fit: BoxFit.cover),
+          const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Colors.transparent, Color(0x33000000), Color(0xF2000000)],
+                stops: [.3, .6, 1],
+              ),
+            ),
+          ),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 14,
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, height: 1.1)),
+              const SizedBox(height: 5),
+              Text(
+                isYt
+                    ? [item.channelName, item.views, item.uploaded].where((e) => e.isNotEmpty).join(' • ')
+                    : [item.subtitle, item.type == 'series' ? 'Series' : 'Movie'].where((e) => e.isNotEmpty).join(' • '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: AppColors.muted, fontSize: 11.5),
+              ),
+              const SizedBox(height: 10),
+              Row(children: [
+                FilledButton.icon(
+                  style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black, visualDensity: VisualDensity.compact),
+                  onPressed: onPlay,
+                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                  label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w700)),
+                ),
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: Colors.white,
+                    side: BorderSide(color: Colors.white.withValues(alpha: .4)),
+                  ),
+                  onPressed: onTap,
+                  icon: const Icon(Icons.info_outline, size: 15),
+                  label: const Text('Details'),
+                ),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
+}
+
+class LoadingRow extends StatelessWidget {
+  const LoadingRow({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      child: Row(children: const [
+        Expanded(child: ShimmerBox(height: 150)),
+        SizedBox(width: 12),
+        Expanded(child: ShimmerBox(height: 150)),
+      ]),
+    );
+  }
+}
+
+class SkeletonHome extends StatelessWidget {
+  const SkeletonHome({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return Column(children: [
+      const Padding(padding: EdgeInsets.symmetric(horizontal: 16), child: ShimmerBox(height: 230, radius: 22)),
+      const SizedBox(height: 18),
+      for (var r = 0; r < 2; r++) ...[
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 16),
+          child: Align(alignment: Alignment.centerLeft, child: ShimmerBox(width: 150, height: 20)),
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          height: 190,
+          child: ListView.separated(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            scrollDirection: Axis.horizontal,
+            itemCount: 3,
+            separatorBuilder: (_, __) => const SizedBox(width: 12),
+            itemBuilder: (_, __) => const SizedBox(width: 120, child: ShimmerBox(height: 190, radius: 14)),
+          ),
+        ),
+        const SizedBox(height: 16),
+      ],
+    ]);
+  }
+}
+
+class EmptyState extends StatelessWidget {
+  final String message;
+  final IconData icon;
+  final VoidCallback? onRetry;
+  const EmptyState({super.key, required this.message, this.icon = Icons.wifi_off_rounded, this.onRetry});
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 48),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(icon, size: 52, color: AppColors.muted),
+          const SizedBox(height: 12),
+          Text(message, textAlign: TextAlign.center, style: const TextStyle(color: AppColors.muted)),
+          if (onRetry != null) ...[
+            const SizedBox(height: 14),
+            OutlinedButton(onPressed: onRetry, child: const Text('Try again')),
+          ],
+        ]),
+      );
+}

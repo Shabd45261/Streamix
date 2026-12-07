@@ -1,0 +1,90 @@
+# Streamix
+
+Streamix is an Android media app for movies, series, YouTube, and adult shorts. It uses a three-profile model so each kind of content has its own home feed, search history, library, watch progress, and recommendations.
+
+## Profiles
+
+| Profile | Content | Main sources |
+| --- | --- | --- |
+| Movies | Movies and series with seasons/episodes | Castle / Plavio meta and stream providers |
+| YouTube | YouTube videos and shorts | Direct YouTube extraction (`youtube_explode_dart`) |
+| Adult | Adult videos and vertical shorts | PornHat, FikFap, RedGifs fallback |
+
+The Adult profile is private by default: it is locked behind a 4-digit PIN, its thumbnails are blurred in the library until revealed, and Android's `FLAG_SECURE` hides its content from the recents screen and screenshots while active.
+
+## Features
+
+- Material 3 UI with a horizontal pager: Home, Shorts, Search, Library, Settings.
+- Profile switcher (tap, long-press, or drag up/down) and per-profile data.
+- Hero carousel, movie/series posters, YouTube 16:9 cards, and shorts rows.
+- Vertical shorts player with preloading, a sliding cache window, likes/dislikes, and channel pages.
+- Movie/series detail pages with trailer, cast, recommendations, and episode lists.
+- Player with minimize-to-mini-player, resize modes, seek gestures, speed, quality/source switching, audio tracks, subtitles, resume, and PiP.
+- Automatic source failover: if a stream does not start or dies, the player tries the next working source and closes when none are left.
+- Learning feed: on-device ranking from likes, opens, and watch time (stored per profile).
+- Library with continue watching, watchlist, liked videos, history, playlists, and finished items.
+- Search with query expansion/autocomplete fallbacks, recent searches, and channel results.
+- Compulsory ad overlay on launch, every 15 minutes, and on profile change (VAST/ExoClick with a safe fallback).
+
+## Requirements
+
+- Flutter 3.44+ / Dart 3.12+
+- Android SDK with a device or emulator (min SDK 24)
+- Java 17
+
+## Build
+
+```bash
+flutter pub get
+flutter analyze
+flutter build apk --release
+```
+
+The release APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
+
+### Release signing
+
+The signing key is **not** included in this repository. Create `android/key.properties`:
+
+```properties
+storeFile=../release.jks
+storePassword=your_store_password
+keyAlias=your_key_alias
+keyPassword=your_key_password
+```
+
+Place the keystore at `android/release.jks`. Without `key.properties`, release builds fall back to debug signing so the project still builds.
+
+## Install
+
+Download the latest signed APK from the [Releases](https://github.com/Shabd45261/Streamix/releases) page and install it on an Android device:
+
+```bash
+adb install -r Streamix-flutter-latest.apk
+```
+
+## Project layout
+
+```
+lib/
+├── main.dart              # app entry point
+├── app_state.dart         # profiles, history, library, privacy state
+├── models.dart            # shared data models
+├── player_session.dart    # playback session, failover, progress
+├── screens/               # home, shorts, search, library, detail, player, channel, settings
+├── services/              # content providers, feed learning, fuzzy search, HTTP
+├── widgets/               # shared UI, ad overlay, media actions, profile switcher, privacy lock
+└── theme.dart             # Material 3 theme
+android/                   # Android runner and signing configuration
+assets/                    # profile artwork and app icon
+```
+
+## Notes
+
+- Streamix is a client for third-party content providers. Provider availability can change, and some sources may stop working without notice. The app marks source health and automatically switches when a source fails.
+- All personal data (history, likes, watch progress, recent searches, feed signals) stays on the device in `SharedPreferences`.
+- Ads are provided by ExoClick; when no ad fills, a short branded fallback is shown instead of blocking the app.
+
+## License
+
+Private project. All rights reserved.
