@@ -12,6 +12,28 @@ Streamix is an Android media app for movies, series, YouTube, and adult shorts. 
 
 The Adult profile is private by default: it is locked behind a 4-digit PIN, its thumbnails are blurred in the library until revealed, and Android's `FLAG_SECURE` hides its content from the recents screen and screenshots while active.
 
+## Screenshots
+
+### Android
+
+<p>
+  <img src="snippets/android/android-1.jpg" width="220" alt="Android screenshot 1" />
+  <img src="snippets/android/android-2.jpeg" width="220" alt="Android screenshot 2" />
+  <img src="snippets/android/android-3.jpeg" width="220" alt="Android screenshot 3" />
+  <img src="snippets/android/android-4.jpeg" width="220" alt="Android screenshot 4" />
+  <img src="snippets/android/android-5.jpeg" width="220" alt="Android screenshot 5" />
+</p>
+
+### Windows
+
+<p>
+  <img src="https://raw.githubusercontent.com/Shabd45261/Streamix-PC/main/snippets/pc/pc-1.jpg" width="420" alt="PC screenshot 1" />
+  <img src="https://raw.githubusercontent.com/Shabd45261/Streamix-PC/main/snippets/pc/pc-2.jpg" width="420" alt="PC screenshot 2" />
+  <img src="https://raw.githubusercontent.com/Shabd45261/Streamix-PC/main/snippets/pc/pc-3.jpg" width="420" alt="PC screenshot 3" />
+  <img src="https://raw.githubusercontent.com/Shabd45261/Streamix-PC/main/snippets/pc/pc-4.jpg" width="420" alt="PC screenshot 4" />
+  <img src="https://raw.githubusercontent.com/Shabd45261/Streamix-PC/main/snippets/pc/pc-5.jpg" width="420" alt="PC screenshot 5" />
+</p>
+
 ## Features
 
 - Material 3 UI with a horizontal pager: Home, Shorts, Search, Library, Settings.
@@ -24,7 +46,7 @@ The Adult profile is private by default: it is locked behind a 4-digit PIN, its 
 - Learning feed: on-device ranking from likes, opens, and watch time (stored per profile).
 - Library with continue watching, watchlist, liked videos, history, playlists, and finished items.
 - Search with query expansion/autocomplete fallbacks, recent searches, and channel results.
-- Compulsory ad overlay on launch, every 15 minutes, and on profile change (VAST/ExoClick with a safe fallback).
+- Ads: once-per-day launch ad and a pre-roll ad before normal video plays (no ads in Shorts). VAST/ExoClick with click-through redirect and safe fallback.
 
 ## Requirements
 
