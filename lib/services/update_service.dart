@@ -8,7 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 /// Checks the matching GitHub repository for a newer release and offers the
 /// right download for this platform.
 class UpdateService {
-  static const currentVersion = '1.0.3';
+  static const currentVersion = '1.0.4';
   static const androidRepo = 'Shabd45261/Streamix';
   static const pcRepo = 'Shabd45261/Streamix-PC';
 

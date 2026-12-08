@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../player_session.dart';
@@ -133,7 +134,23 @@ class _RootShellState extends State<RootShell> {
       NavigationRailDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings_rounded), label: Text('Settings')),
     ];
 
-    return Stack(children: [
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        final nav = Navigator.of(context);
+        if (nav.canPop()) {
+          nav.maybePop();
+          return;
+        }
+        // On TV/Android back: go to Home first, then exit.
+        if (_page != 0) {
+          _goToNav(0);
+          return;
+        }
+        SystemNavigator.pop();
+      },
+      child: Stack(children: [
       DesktopInput(
         onNextTab: () => _stepNav(1),
         onPrevTab: () => _stepNav(-1),
@@ -197,6 +214,7 @@ class _RootShellState extends State<RootShell> {
         ),
       if (profile == ProfileType.adult && !app.adultUnlocked)
         const Positioned.fill(child: PrivacyLock()),
-    ]);
+    ]),
+    );
   }
 }

@@ -1,25 +1,30 @@
-﻿# Streamix v1.0.3 (281)
+﻿# Streamix v1.0.4 (282)
 
-Android TV support + v1.0.2 fixes packaged as the latest release.
+Android TV usability fixes + performance fix for YouTube profile.
 
 ## What changed
 
-- Android TV support: added Leanback launcher entry, TV banner reference, and declared touchscreen not required (same APK works on Android phones/tablets and Android TV).
-- Includes all v1.0.2 fixes: YouTube playback fix, channel avatar overlay fix, 9:16 shorts window, faster shorts preload, adult row de-dup, reduced lag, once-per-day launch ad, pre-roll video ad with click/end redirect (no ads in Shorts).
+- Fixed Android TV D-pad navigation issues: profile switcher/cards/select actions respond to D-pad Select/Enter, search and channel items are focusable, settings/PIN screens tuned for TV navigation.
+- Fixed back behavior: Android/TV back navigates back (or returns Home) instead of closing the app unexpectedly.
+- Fixed player exit orientation issue: leaving a video no longer forces the app into portrait/9:16 on TV.
+- Fixed TV launcher/home-screen entry: split phone/TV launcher intent filters and added TV banner.
+- Fixed YouTube profile freeze/lag: YouTube home/shorts loading is batched, reduced, and timeout-guarded to avoid overloading TV/low-end devices.
+- Updated stale settings/about text.
 
 ## Artifacts
 
-- `Streamix-flutter-latest.apk` - signed Android/Android TV APK (universal)
+- `Streamix-flutter-latest.apk` - signed universal Android/Android TV APK
 - `Streamix-androidtv-latest.apk` - same signed APK labeled for Android TV
-- `dist/Streamix-flutter-latest.apk` - same signed APK in repo
+- `dist/Streamix-flutter-latest.apk`
+- `dist/Streamix-androidtv-latest.apk`
 
 ## Version / tags
 
-- App version: **v1.0.3** (build 281)
-- Main repo tag: `v1.0.3-flutter`
-- PC repo tag: `v1.0.2-pc` (no Windows code change in this release)
+- App version: **v1.0.4** (build 282)
+- Main repo tag: `v1.0.4-flutter`
+- PC repo tag: `v1.0.2-pc` (no Windows code change)
 
 ## Notes
 
 - Package: `com.streamix.app` (same signing key, updates existing install).
-- Ad fill depends on ExoClick network availability.
+- Ad fill/click URL availability depends on ExoClick/VAST response.

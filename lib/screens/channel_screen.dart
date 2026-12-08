@@ -295,7 +295,7 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
         padding: const EdgeInsets.all(12),
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (MediaQuery.of(context).size.width / 150).floor().clamp(3, 8), childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
         itemCount: shorts.length,
-        itemBuilder: (_, i) => GestureDetector(
+        itemBuilder: (_, i) => PressableScale(
           onTap: () => _openShort(i),
           child: ClipRRect(
             borderRadius: BorderRadius.circular(12),
@@ -316,7 +316,7 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
       itemCount: videos.length,
       itemBuilder: (_, i) {
         final v = videos[i];
-        return GestureDetector(
+        return PressableScale(
           onTap: () => _playVideo(v),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Expanded(

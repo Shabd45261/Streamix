@@ -148,32 +148,49 @@ class _HomeScreenState extends State<HomeScreen> {
       loading = false;
     });
 
-    final shortsFuture = YoutubeService.shortsFeed();
-    final categories = <String, Future<List<MediaItem>>>{
-      'Music': YoutubeService.search('music videos'),
-      'Gaming': YoutubeService.search('gaming'),
-      'Tech': YoutubeService.search('technology'),
-      'Comedy': YoutubeService.search('comedy'),
-      'News': YoutubeService.search('news today'),
-      'Sports': YoutubeService.search('sports highlights'),
-      'Movies': YoutubeService.search('movie trailers'),
-      'Food': YoutubeService.search('food recipes'),
-      'Travel': YoutubeService.search('travel vlog'),
-    };
-    await Future.wait(categories.entries.map((entry) async {
-      final list = await entry.value;
+    // Load in small batches to avoid freezing low-end/TV devices.
+    final categories = <MapEntry<String, String>>[
+      const MapEntry('Music', 'music videos'),
+      const MapEntry('Gaming', 'gaming'),
+      const MapEntry('Tech', 'technology'),
+      const MapEntry('Comedy', 'comedy'),
+      const MapEntry('News', 'news today'),
+      const MapEntry('Sports', 'sports highlights'),
+    ];
+    for (var i = 0; i < categories.length; i += 2) {
       if (!mounted || generation != _loadGeneration) return;
-      final filtered = list
-          .where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId))
-          .toList();
-      if (filtered.isEmpty) return;
-      seen.addAll(filtered.map((m) => m.id));
-      setState(() => rows.add(_RowData(entry.key, filtered)));
-    }));
+      final batch = categories.skip(i).take(2).toList();
+      final results = await Future.wait(batch.map((entry) async {
+        try {
+          final list = await YoutubeService.search(entry.value).timeout(const Duration(seconds: 20));
+          return MapEntry(entry.key, list);
+        } catch (_) {
+          return MapEntry(entry.key, const <MediaItem>[]);
+        }
+      }));
+      if (!mounted || generation != _loadGeneration) return;
+      final next = <_RowData>[];
+      for (final r in results) {
+        final filtered = r.value
+            .where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId))
+            .toList();
+        if (filtered.isEmpty) continue;
+        seen.addAll(filtered.map((m) => m.id));
+        next.add(_RowData(r.key, filtered));
+      }
+      if (next.isNotEmpty) {
+        setState(() => rows = [...rows, ...next]);
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
 
-    final shortsList = await shortsFuture;
+    try {
+      final shortsList = await YoutubeService.shortsFeed().timeout(const Duration(seconds: 20));
+      if (!mounted || generation != _loadGeneration) return;
+      if (shortsList.isNotEmpty) setState(() => shorts = shortsList.take(10).toList());
+    } catch (_) {}
+
     if (!mounted || generation != _loadGeneration) return;
-    setState(() => shorts = shortsList);
     final ranked = await _rankRows('youtube', rows);
     if (mounted && generation == _loadGeneration) setState(() => rows = ranked);
   }

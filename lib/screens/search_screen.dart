@@ -311,26 +311,29 @@ class _CompactResult extends StatelessWidget {
   const _CompactResult({required this.item, required this.onTap, this.onLongPress});
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return PressableScale(
       onTap: onTap,
       onLongPress: onLongPress,
-      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(12),
-          child: SizedBox(width: 150, height: 84, child: NetImage(item.poster, fallback: Icons.movie_outlined)),
-        ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13, height: 1.25)),
-            const SizedBox(height: 4),
-            Text(
-              [item.subtitle, item.type == 'series' ? 'Series' : item.type == 'adult' ? 'Adult' : 'Movie'].where((e) => e.isNotEmpty).join(' • '),
-              style: const TextStyle(color: AppColors.muted, fontSize: 11),
-            ),
-          ]),
-        ),
-      ]),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: SizedBox(width: 150, height: 84, child: NetImage(item.poster, fallback: Icons.movie_outlined)),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13, height: 1.25)),
+              const SizedBox(height: 4),
+              Text(
+                [item.subtitle, item.type == 'series' ? 'Series' : item.type == 'adult' ? 'Adult' : 'Movie'].where((e) => e.isNotEmpty).join(' - '),
+                style: const TextStyle(color: AppColors.muted, fontSize: 11),
+              ),
+            ]),
+          ),
+        ]),
+      ),
     );
   }
 }

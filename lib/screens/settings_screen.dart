@@ -64,7 +64,7 @@ class SettingsScreen extends StatelessWidget {
           title: 'Ads',
           icon: Icons.campaign_outlined,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('A short sponsored video plays at launch, every 15 minutes, and when you switch profiles.', style: TextStyle(fontSize: 12, color: AppColors.muted, height: 1.4)),
+            const Text('A short sponsored ad may play once per day on launch and before normal video playback. Shorts do not show pre-roll ads.', style: TextStyle(fontSize: 12, color: AppColors.muted, height: 1.4)),
             const SizedBox(height: 10),
             OutlinedButton.icon(
               onPressed: () => app.triggerAd('manual'),
@@ -87,12 +87,15 @@ class SettingsScreen extends StatelessWidget {
               onTap: () => app.clearHistory(),
             ),
             const Divider(height: 1),
-            const ListTile(
+            ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: Icon(Icons.cleaning_services_outlined),
-              title: Text('Clear cache', style: TextStyle(fontSize: 14)),
-              subtitle: Text('Image and video cache', style: TextStyle(fontSize: 11, color: AppColors.muted)),
-              trailing: Icon(Icons.chevron_right),
+              leading: const Icon(Icons.cleaning_services_outlined),
+              title: const Text('Clear cache', style: TextStyle(fontSize: 14)),
+              subtitle: const Text('Image and video cache', style: TextStyle(fontSize: 11, color: AppColors.muted)),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cache clear is not available in this build.')));
+              },
             ),
           ]),
         ),
@@ -102,10 +105,11 @@ class SettingsScreen extends StatelessWidget {
           icon: Icons.info_outline,
           child: Column(children: const [
             _kv('App', 'Streamix'),
-            _kv('Version', '1.0.0+278 • Flutter'),
-            _kv('Movies & Series', 'Castle (PlavioHD bridge)'),
-            _kv('YouTube', 'Piped API'),
-            _kv('Adult shorts', 'FikFap'),
+            _kv('Version', '1.0.4+282 (Flutter)'),
+            _kv('Movies & Series', 'Castle / Plavio sources'),
+            _kv('YouTube', 'Direct extraction (youtube_explode_dart)'),
+            _kv('Adult videos', 'PornHat'),
+            _kv('Adult shorts', 'FikFap / RedGifs'),
             _kv('Design', 'Material 3'),
           ]),
         ),

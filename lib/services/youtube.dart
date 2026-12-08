@@ -256,23 +256,27 @@ class YoutubeService {
     if (_shortsCache != null && _shortsAt != null && DateTime.now().difference(_shortsAt!).inMinutes < 15) {
       return _shortsCache!;
     }
-    final queries = ['#shorts viral', '#shorts funny', '#shorts dance', '#shorts trending'];
-    final lists = await Future.wait(queries.map((q) => search(q)));
+    final queries = ['#shorts viral', '#shorts trending'];
     final seen = <String>{};
     final out = <ShortItem>[];
-    for (final v in lists.expand((e) => e)) {
-      if (!seen.add(v.id)) continue;
-      out.add(ShortItem(
-        id: v.id,
-        title: v.title,
-        thumbnail: v.poster,
-        channelName: v.channelName,
-        channelAvatar: v.channelAvatar,
-        channelUrl: v.channelId,
-        channelId: v.channelId,
-        views: v.views,
-        source: 'youtube',
-      ));
+    for (final q in queries) {
+      try {
+        final list = await search(q).timeout(const Duration(seconds: 15));
+        for (final v in list) {
+          if (!seen.add(v.id)) continue;
+          out.add(ShortItem(
+            id: v.id,
+            title: v.title,
+            thumbnail: v.poster,
+            channelName: v.channelName,
+            channelAvatar: v.channelAvatar,
+            channelUrl: v.channelId,
+            channelId: v.channelId,
+            views: v.views,
+            source: 'youtube',
+          ));
+        }
+      } catch (_) {}
     }
     if (out.isNotEmpty) {
       _shortsCache = out;

@@ -78,7 +78,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
     session.controller?.removeListener(_tick);
     session.removeListener(_onSession);
     if (_mobilePlatform) {
-      SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+      SystemChrome.setPreferredOrientations(DeviceOrientation.values);
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     }
     SystemChannel.keepScreenOn(false);
@@ -101,7 +101,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _minimizeAndPop() async {
-    if (_mobilePlatform) await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    if (_mobilePlatform) await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
     if (session.hasVideo) session.minimize();
     if (mounted) Navigator.of(context).pop();
   }
