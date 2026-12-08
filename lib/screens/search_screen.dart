@@ -155,7 +155,11 @@ class _SearchScreenState extends State<SearchScreen> {
     final app = context.watch<AppState>();
     final profile = app.profile;
     final recent = app.recentSearches;
-    return ListView(
+    final wide = MediaQuery.of(context).size.width >= 700;
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 900),
+        child: ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 120),
       children: [
         const Text('Search', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900)),
@@ -231,6 +235,28 @@ class _SearchScreenState extends State<SearchScreen> {
                   padding: const EdgeInsets.only(bottom: 12),
                   child: _CompactResult(item: m, onTap: () => _open(m), onLongPress: () => showMediaActions(context, m, source: 'search')),
                 )
+            else if (wide)
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisExtent: 300,
+                  mainAxisSpacing: 14,
+                  crossAxisSpacing: 14,
+                ),
+                itemCount: _media.length,
+                itemBuilder: (_, i) {
+                  final m = _media[i];
+                  return VideoCard(
+                    item: m,
+                    width: double.infinity,
+                    onTap: () => _open(m),
+                    onChannelTap: m.channelId.isNotEmpty ? () => _openChannel(m) : null,
+                    onLongPress: () => showMediaActions(context, m, source: 'search'),
+                  );
+                },
+              )
             else
               for (final m in _media)
                 Padding(
@@ -250,7 +276,7 @@ class _SearchScreenState extends State<SearchScreen> {
             GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: wide ? 6 : 3, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
               itemCount: _shorts.length,
               itemBuilder: (_, i) => ShortCard(
                 item: _shorts[i],
@@ -271,6 +297,8 @@ class _SearchScreenState extends State<SearchScreen> {
           if (_media.isEmpty && _shorts.isEmpty) const EmptyState(message: 'No results found.', icon: Icons.search_off_rounded),
         ],
       ],
+        ),
+      ),
     );
   }
 }

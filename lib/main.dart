@@ -14,7 +14,11 @@ void main() {
   // video_player has no Windows implementation of its own; media_kit backs it
   // on desktop while Android keeps the official ExoPlayer plugin.
   if (Platform.isWindows) {
-    VideoPlayerMediaKit.ensureInitialized(windows: true);
+    try {
+      VideoPlayerMediaKit.ensureInitialized(windows: true);
+    } catch (e) {
+      debugPrint('Windows video initialization failed: $e');
+    }
   }
   final appState = AppState();
   appState.init();

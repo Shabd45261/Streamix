@@ -35,6 +35,7 @@ class _HomeScreenState extends State<HomeScreen> {
   List<_RowData> rows = [];
   List<ShortItem> shorts = [];
   String? error;
+  int _loadGeneration = 0;
 
   @override
   void initState() {
@@ -53,6 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _load() async {
+    final generation = ++_loadGeneration;
     setState(() {
       loading = true;
       error = null;
@@ -73,30 +75,7 @@ class _HomeScreenState extends State<HomeScreen> {
         }
         shorts = [];
       } else if (profile == ProfileType.youtube) {
-        final categories = <String, Future<List<MediaItem>>>{
-          'Trending': YoutubeService.trending(),
-          'Music': YoutubeService.search('music videos'),
-          'Gaming': YoutubeService.search('gaming'),
-          'Tech': YoutubeService.search('technology'),
-          'Comedy': YoutubeService.search('comedy'),
-          'News': YoutubeService.search('news today'),
-          'Sports': YoutubeService.search('sports highlights'),
-          'Movies': YoutubeService.search('movie trailers'),
-          'Food': YoutubeService.search('food recipes'),
-          'Travel': YoutubeService.search('travel vlog'),
-        };
-        final settled = await Future.wait(categories.entries.map((e) async => MapEntry(e.key, await e.value)));
-        final results = {for (final e in settled) e.key: e.value};
-        hero = (results['Trending'] ?? []).take(8).toList();
-        final seen = hero.map((e) => e.id).toSet();
-        rows = [];
-        for (final e in results.entries) {
-          final filtered = e.value.where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
-          seen.addAll(filtered.map((m) => m.id));
-          if (filtered.isNotEmpty) rows.add(_RowData(e.key, filtered));
-        }
-        shorts = await YoutubeService.shortsFeed();
-        rows = await _rankRows('youtube', rows);
+        await _loadYoutube(app, generation);
       } else {
         // Shorts feed (FikFap, with RedGifs fallback).
         var feed = await FikfapService.feed(amount: 50);
@@ -133,7 +112,52 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (e) {
       error = e.toString();
     }
-    if (mounted) setState(() => loading = false);
+    if (mounted && generation == _loadGeneration) setState(() => loading = false);
+  }
+
+  /// Loads YouTube progressively: the hero appears after the first search,
+  /// then each shelf is appended as soon as its query returns.
+  Future<void> _loadYoutube(AppState app, int generation) async {
+    final trending = await YoutubeService.trending();
+    if (!mounted || generation != _loadGeneration) return;
+    final seen = <String>{};
+    final heroItems = trending.take(8).toList();
+    seen.addAll(heroItems.map((e) => e.id));
+    setState(() {
+      hero = heroItems;
+      rows = [];
+      shorts = [];
+      loading = false;
+    });
+
+    final shortsFuture = YoutubeService.shortsFeed();
+    final categories = <String, Future<List<MediaItem>>>{
+      'Music': YoutubeService.search('music videos'),
+      'Gaming': YoutubeService.search('gaming'),
+      'Tech': YoutubeService.search('technology'),
+      'Comedy': YoutubeService.search('comedy'),
+      'News': YoutubeService.search('news today'),
+      'Sports': YoutubeService.search('sports highlights'),
+      'Movies': YoutubeService.search('movie trailers'),
+      'Food': YoutubeService.search('food recipes'),
+      'Travel': YoutubeService.search('travel vlog'),
+    };
+    await Future.wait(categories.entries.map((entry) async {
+      final list = await entry.value;
+      if (!mounted || generation != _loadGeneration) return;
+      final filtered = list
+          .where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId))
+          .toList();
+      if (filtered.isEmpty) return;
+      seen.addAll(filtered.map((m) => m.id));
+      setState(() => rows.add(_RowData(entry.key, filtered)));
+    }));
+
+    final shortsList = await shortsFuture;
+    if (!mounted || generation != _loadGeneration) return;
+    setState(() => shorts = shortsList);
+    final ranked = await _rankRows('youtube', rows);
+    if (mounted && generation == _loadGeneration) setState(() => rows = ranked);
   }
 
   /// Personalises rows with the on-device learning feed.

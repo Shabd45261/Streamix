@@ -13,6 +13,9 @@ class YoutubeService {
   static final Map<String, String> _avatarCache = {};
   static final Map<String, Channel> _channelCache = {};
   static final Set<String> _badQueries = {};
+  static final Map<String, ({DateTime at, List<Video> videos})> _searchCache = {};
+  static final Map<String, ({DateTime at, List<String> items})> _suggestionCache = {};
+  static const _cacheTtl = Duration(minutes: 10);
 
   // YouTube throttles bursts of search requests; keep at most 3 in flight.
   static int _activeSearches = 0;
@@ -45,6 +48,12 @@ class YoutubeService {
   /// (e.g. "Men Of Culture") throw while parsing a result; retrying with a
   /// slightly different query returns normal results.
   static Future<List<Video>> _searchVideos(String query, {int limit = 24}) async {
+    final cacheKey = query.trim().toLowerCase();
+    final cached = _searchCache[cacheKey];
+    if (cached != null && DateTime.now().difference(cached.at) < _cacheTtl) {
+      return cached.videos.take(limit).toList();
+    }
+
     final variants = <String>[];
     final seen = <String>{};
     void add(String q) {
@@ -52,36 +61,47 @@ class YoutubeService {
       if (v.isNotEmpty && seen.add(v.toLowerCase())) variants.add(v);
     }
 
-    // Keep the original first; " video" is the known-good fallback, then
-    // autocomplete suggestions (they almost always return results).
+    // Keep the original first; " video" is the known-good fallback. Only ask
+    // for autocomplete suggestions after those fail - it is an extra network
+    // round trip on every search otherwise.
     add(query);
     add('$query video');
-    for (final s in await _suggestions(query)) {
-      add(s);
-    }
-    for (final v in Fuzzy.variants(query)) {
-      add(v);
-    }
+    var suggestionsAdded = false;
 
     var attempts = 0;
-    for (final q in variants) {
+    var index = 0;
+    while (index < variants.length) {
       if (attempts++ >= 8) break;
+      final q = variants[index++];
       if (_badQueries.contains(q)) continue;
       for (var attempt = 0; attempt < 2; attempt++) {
         try {
           final results = await _limited(() => _yt.search.search(q)).timeout(const Duration(seconds: 15));
           final videos = results.whereType<Video>().take(limit).toList();
-          if (videos.isNotEmpty) return videos;
+          if (videos.isNotEmpty) {
+            _searchCache[cacheKey] = (at: DateTime.now(), videos: videos);
+            return videos;
+          }
           break;
         } catch (_) {
           if (attempt == 1) {
             _badQueries.add(q);
           } else {
-            await Future.delayed(const Duration(milliseconds: 400));
+            await Future.delayed(const Duration(milliseconds: 300));
           }
         }
       }
-      await Future.delayed(const Duration(milliseconds: 200));
+      // Fetch suggestions lazily, after the cheap variants failed.
+      if (!suggestionsAdded && index >= 2) {
+        suggestionsAdded = true;
+        for (final s in await _suggestions(query)) {
+          add(s);
+        }
+        for (final v in Fuzzy.variants(query)) {
+          add(v);
+        }
+      }
+      await Future.delayed(const Duration(milliseconds: 100));
     }
     return [];
   }
@@ -89,6 +109,11 @@ class YoutubeService {
   /// YouTube autocomplete suggestions give us queries that actually return
   /// results when the literal query trips the extractor.
   static Future<List<String>> _suggestions(String query) async {
+    final key = query.trim().toLowerCase();
+    final cached = _suggestionCache[key];
+    if (cached != null && DateTime.now().difference(cached.at) < _cacheTtl) {
+      return cached.items;
+    }
     try {
       final raw = await Http.getText(
         'https://suggestqueries.google.com/complete/search?client=youtube&ds=yt&hl=en&q=${Uri.encodeQueryComponent(query)}',
@@ -99,11 +124,13 @@ class YoutubeService {
       if (start < 0 || end <= start) return [];
       final data = json.decode(raw.substring(start + 1, end));
       if (data is List && data.length > 1 && data[1] is List) {
-        return (data[1] as List)
+        final items = (data[1] as List)
             .map((e) => e is List && e.isNotEmpty ? e.first.toString() : '')
             .where((e) => e.isNotEmpty)
             .take(6)
             .toList();
+        _suggestionCache[key] = (at: DateTime.now(), items: items);
+        return items;
       }
     } catch (_) {}
     return [];
@@ -134,20 +161,18 @@ class YoutubeService {
     for (final m in items) {
       if (m.channelId.isEmpty || _avatarCache.containsKey(m.channelId)) continue;
       ids.add(m.channelId);
-      if (ids.length >= 10) break;
+      if (ids.length >= 6) break;
     }
     final list = ids.toList();
-    for (var i = 0; i < list.length; i += 4) {
-      await Future.wait(list.skip(i).take(4).map((id) async {
-        try {
-          final ch = await _yt.channels.get(id).timeout(const Duration(seconds: 6));
-          _avatarCache[id] = ch.logoUrl;
-          _channelCache[id] = ch;
-        } catch (_) {
-          _avatarCache[id] = '';
-        }
-      }));
-    }
+    await Future.wait(list.map((id) async {
+      try {
+        final ch = await _yt.channels.get(id).timeout(const Duration(seconds: 4));
+        _avatarCache[id] = ch.logoUrl;
+        _channelCache[id] = ch;
+      } catch (_) {
+        _avatarCache[id] = '';
+      }
+    }));
     return items
         .map((m) {
           final avatar = _avatarCache[m.channelId] ?? '';
@@ -225,7 +250,7 @@ class YoutubeService {
   }
 
   static Future<List<ShortItem>> shortsFeed() async {
-    final queries = ['#shorts viral', '#shorts funny', '#shorts dance', '#shorts trending', '#shorts satisfying', '#shorts comedy'];
+    final queries = ['#shorts viral', '#shorts funny', '#shorts dance', '#shorts trending'];
     final lists = await Future.wait(queries.map((q) => search(q)));
     final seen = <String>{};
     final out = <ShortItem>[];

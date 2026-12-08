@@ -60,7 +60,15 @@ powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1
 
 The executable is `Streamix.exe`, written under `build\windows\x64\runner\Release\`. It must stay next to the `data` folder and DLLs, so distribute the whole Release folder or the generated zip.
 
-Desktop notes: mouse and trackpad dragging is enabled for the pager and the shorts feed. Video playback on Windows is backed by `media_kit` (libmpv) through `video_player_media_kit`; Android keeps the official ExoPlayer implementation.
+Desktop notes: mouse and trackpad dragging is enabled for the pager and the shorts feed.
+
+### Desktop controls
+
+- **Keyboard:** `Ctrl+Tab` / `Ctrl+Shift+Tab` (or `Ctrl+Left/Right`) switch tabs, `Ctrl+P` switches profile, `Ctrl+F` opens search, `F1` shows all shortcuts, `Esc` goes back.
+- **Mouse:** wheel and drag scroll; back/forward buttons navigate; right-drag left/right switches tab.
+- **Touch:** two-finger scroll/pan, two-finger tap play/pause, three-finger swipe left/right for tabs and up/down for profiles.
+- **Player:** `Space`/`K` play-pause, `J`/`L` or arrows seek, up/down volume, `F` resize, `S` player menu, `P` picture-in-picture, `Esc` close.
+- **Shorts:** `Space` play-pause, up/down previous/next, `L` like, `D` dislike, `Esc` close. Video playback on Windows is backed by `media_kit` (libmpv) through `video_player_media_kit`; Android keeps the official ExoPlayer implementation.
 
 ### Release signing
 
@@ -98,6 +106,15 @@ lib/
 android/                   # Android runner and signing configuration
 assets/                    # profile artwork and app icon
 ```
+
+## Updates
+
+The app checks the latest GitHub release for its platform and offers a download when a newer version is published:
+
+- Android: https://github.com/Shabd45261/Streamix/releases
+- Windows PC: https://github.com/Shabd45261/Streamix-PC/releases
+
+The Windows build and portable package are also published in the [Streamix-PC](https://github.com/Shabd45261/Streamix-PC) repository.
 
 ## Notes
 

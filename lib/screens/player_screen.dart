@@ -106,6 +106,32 @@ class _PlayerScreenState extends State<PlayerScreen> {
     if (mounted) Navigator.of(context).pop();
   }
 
+  void _showKeyboardHelp() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Player shortcuts'),
+        content: const SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('Space / K  -  play or pause'),
+            Text('J / L or Left / Right  -  seek 10 seconds'),
+            Text('Up / Down  -  volume'),
+            Text('F  -  resize mode'),
+            Text('S  -  player menu (quality, audio, subtitles, speed)'),
+            Text('P  -  picture in picture'),
+            Text(', / .  -  speed down / up'),
+            Text('Home / End  -  start / end'),
+            Text('Esc  -  close player'),
+            Text('Tab / Shift+Tab  -  move between controls'),
+            SizedBox(height: 8),
+            Text('Press ? anytime to show this again.', style: TextStyle(fontSize: 11)),
+          ]),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close'))],
+      ),
+    );
+  }
+
   void _scheduleHide() {
     _hideTimer?.cancel();
     if (!_controls) return;
@@ -299,7 +325,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
         if (didPop) return;
         _minimizeAndPop();
       },
-      child: Scaffold(
+      child: Focus(
+        autofocus: true,
+        child: CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.space): session.togglePlay,
+            const SingleActivator(LogicalKeyboardKey.keyK): session.togglePlay,
+            const SingleActivator(LogicalKeyboardKey.arrowLeft): () => session.seekBy(-10),
+            const SingleActivator(LogicalKeyboardKey.keyJ): () => session.seekBy(-10),
+            const SingleActivator(LogicalKeyboardKey.arrowRight): () => session.seekBy(10),
+            const SingleActivator(LogicalKeyboardKey.keyL): () => session.seekBy(10),
+            const SingleActivator(LogicalKeyboardKey.arrowUp): () {
+              _volumeVal = (_volumeVal + .05).clamp(0.0, 1.0);
+              SystemChannel.setVolume(_volumeVal);
+              setState(() {});
+            },
+            const SingleActivator(LogicalKeyboardKey.arrowDown): () {
+              _volumeVal = (_volumeVal - .05).clamp(0.0, 1.0);
+              SystemChannel.setVolume(_volumeVal);
+              setState(() {});
+            },
+            const SingleActivator(LogicalKeyboardKey.keyF): () => setState(() => _fitMode = _fitMode.next),
+            const SingleActivator(LogicalKeyboardKey.keyS): _openSheet,
+            const SingleActivator(LogicalKeyboardKey.keyP): _pip,
+            const SingleActivator(LogicalKeyboardKey.escape): _minimizeAndPop,
+            const SingleActivator(LogicalKeyboardKey.comma): () => session.setSpeed((session.speed - .25).clamp(.5, 2.0)),
+            const SingleActivator(LogicalKeyboardKey.period): () => session.setSpeed((session.speed + .25).clamp(.5, 2.0)),
+            const SingleActivator(LogicalKeyboardKey.home): () => session.seekTo(Duration.zero),
+            const SingleActivator(LogicalKeyboardKey.end): () {
+              final d = session.controller?.value.duration;
+              if (d != null) session.seekTo(d);
+            },
+            const SingleActivator(LogicalKeyboardKey.slash, shift: true): _showKeyboardHelp,
+          },
+          child: Scaffold(
         backgroundColor: Colors.black,
         body: Stack(fit: StackFit.expand, children: [
           GestureDetector(
@@ -631,6 +690,8 @@ class _PlayerScreenState extends State<PlayerScreen> {
               ),
             ),
         ]),
+      ),
+        ),
       ),
     );
   }

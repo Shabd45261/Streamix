@@ -247,6 +247,7 @@ class PressableScale extends StatefulWidget {
 
 class _PressableScaleState extends State<PressableScale> {
   bool _pressed = false;
+  bool _focused = false;
 
   void _setPressed(bool value) {
     if (_pressed == value || !mounted) return;
@@ -255,24 +256,53 @@ class _PressableScaleState extends State<PressableScale> {
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: (_) => _setPressed(true),
-      onTapCancel: () => _setPressed(false),
-      onTapUp: (_) => _setPressed(false),
-      onTap: widget.onTap,
-      onLongPress: widget.onLongPress == null
-          ? null
-          : () {
-              HapticFeedback.mediumImpact();
-              widget.onLongPress!();
-            },
-      onLongPressEnd: widget.onLongPress == null ? null : (_) => _setPressed(false),
-      child: AnimatedScale(
-        scale: _pressed ? 1.03 : 1,
-        duration: const Duration(milliseconds: 120),
-        curve: Curves.easeOut,
-        child: widget.child,
+    final enabled = widget.onTap != null || widget.onLongPress != null;
+    return FocusableActionDetector(
+      enabled: enabled,
+      shortcuts: const {
+        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+      },
+      actions: {
+        ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+          widget.onTap?.call();
+          return null;
+        }),
+      },
+      onShowFocusHighlight: (value) {
+        if (mounted && _focused != value) setState(() => _focused = value);
+      },
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (_) => _setPressed(true),
+          onTapCancel: () => _setPressed(false),
+          onTapUp: (_) => _setPressed(false),
+          onTap: widget.onTap,
+          onLongPress: widget.onLongPress == null
+              ? null
+              : () {
+                  HapticFeedback.mediumImpact();
+                  widget.onLongPress!();
+                },
+          onLongPressEnd: widget.onLongPress == null ? null : (_) => _setPressed(false),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 120),
+            foregroundDecoration: _focused
+                ? BoxDecoration(
+                    border: Border.all(color: AppColors.accent, width: 2),
+                    borderRadius: BorderRadius.circular(14),
+                  )
+                : null,
+            child: AnimatedScale(
+              scale: _pressed ? 1.03 : 1,
+              duration: const Duration(milliseconds: 120),
+              curve: Curves.easeOut,
+              child: widget.child,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -300,7 +330,7 @@ class ShortCard extends StatelessWidget {
   const ShortCard({super.key, required this.item, required this.onTap, this.width = 130, this.showViews = false});
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
+    return PressableScale(
       onTap: onTap,
       child: SizedBox(
         width: width,

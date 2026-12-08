@@ -269,7 +269,7 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
                     ? const EmptyState(message: 'No shorts on this channel yet', icon: Icons.play_circle_outline)
                     : GridView.builder(
                         padding: const EdgeInsets.all(12),
-                        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
+                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (MediaQuery.of(context).size.width / 150).floor().clamp(3, 8), childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
                         itemCount: shorts.length,
                         itemBuilder: (_, i) => ShortCard(item: shorts[i], onTap: () => _openShort(i), width: 200),
                       ),
@@ -279,7 +279,7 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
                         itemCount: longs.length,
                         itemBuilder: (_, i) => Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                          child: VideoCard(item: longs[i], width: double.infinity, onTap: () => _playVideo(longs[i])),
+                          child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: VideoCard(item: longs[i], width: double.infinity, onTap: () => _playVideo(longs[i])))),
                         ),
                       ),
               ]),
@@ -293,7 +293,7 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
       if (shorts.isEmpty) return const EmptyState(message: 'No shorts on this channel yet', icon: Icons.play_circle_outline);
       return GridView.builder(
         padding: const EdgeInsets.all(12),
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (MediaQuery.of(context).size.width / 150).floor().clamp(3, 8), childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
         itemCount: shorts.length,
         itemBuilder: (_, i) => GestureDetector(
           onTap: () => _openShort(i),
@@ -312,7 +312,7 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
     }
     return GridView.builder(
       padding: const EdgeInsets.all(12),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 2, childAspectRatio: 16 / 11, mainAxisSpacing: 10, crossAxisSpacing: 10),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 320, childAspectRatio: 16 / 11, mainAxisSpacing: 10, crossAxisSpacing: 10),
       itemCount: videos.length,
       itemBuilder: (_, i) {
         final v = videos[i];

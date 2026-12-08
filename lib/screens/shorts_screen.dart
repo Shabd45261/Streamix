@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player/video_player.dart';
 import '../app_state.dart';
@@ -372,7 +373,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
   @override
   Widget build(BuildContext context) {
     final isAdult = ctx == 'adult';
-    return Scaffold(
+    return _withKeyboard(Scaffold(
       backgroundColor: Colors.black,
       body: Stack(children: [
         if (loading)
@@ -513,7 +514,40 @@ class _ShortsScreenState extends State<ShortsScreen> {
             ),
           ),
       ]),
+    ));
+  }
+
+  Widget _withKeyboard(Widget child) {
+    if (searching) return child;
+    return Focus(
+      autofocus: true,
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.space): _togglePlay,
+          const SingleActivator(LogicalKeyboardKey.arrowUp): _prevPage,
+          const SingleActivator(LogicalKeyboardKey.arrowDown): _nextPage,
+          const SingleActivator(LogicalKeyboardKey.keyL): _like,
+          const SingleActivator(LogicalKeyboardKey.keyD): _dislike,
+          const SingleActivator(LogicalKeyboardKey.escape): () => Navigator.of(context).maybePop(),
+        },
+        child: child,
+      ),
     );
+  }
+
+  void _togglePlay() {
+    final c = _controllers[current];
+    if (c == null) return;
+    c.value.isPlaying ? c.pause() : c.play();
+    setState(() {});
+  }
+
+  void _prevPage() {
+    if (current > 0) _pc.previousPage(duration: const Duration(milliseconds: 250), curve: Curves.easeOutCubic);
+  }
+
+  void _nextPage() {
+    if (current < items.length - 1) _pc.nextPage(duration: const Duration(milliseconds: 250), curve: Curves.easeOutCubic);
   }
 
   Widget _circleButton(IconData icon, VoidCallback onTap) => GestureDetector(

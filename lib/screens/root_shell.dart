@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../player_session.dart';
 import '../services/system_privacy.dart';
+import '../services/update_service.dart';
 import '../widgets/ad_overlay.dart';
+import '../widgets/desktop_input.dart';
 import '../widgets/privacy_lock.dart';
 import '../widgets/mini_player.dart';
 import 'home_screen.dart';
@@ -23,6 +27,20 @@ class _RootShellState extends State<RootShell> {
   late final PageController _pc = PageController();
   int _page = 0;
   ProfileType? _lastProfile;
+  Timer? _adTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // The 15-minute ad break must fire even when the user never taps the
+    // bottom navigation.
+    _adTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) context.read<AppState>().maybeIntervalAd();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) UpdateService.checkAndPrompt(context);
+    });
+  }
 
   @override
   void didChangeDependencies() {
@@ -40,6 +58,7 @@ class _RootShellState extends State<RootShell> {
 
   @override
   void dispose() {
+    _adTimer?.cancel();
     SystemPrivacy.setSecure(false);
     _pc.dispose();
     super.dispose();
@@ -68,11 +87,17 @@ class _RootShellState extends State<RootShell> {
     _pc.animateToPage(target, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
   }
 
+  void _stepNav(int delta) {
+    final next = (_navIndex + delta) % 4;
+    _goToNav(next < 0 ? next + 4 : next);
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final profile = app.profile;
     final hasShorts = profile != ProfileType.movies;
+    final wide = MediaQuery.of(context).size.width >= 900;
     final pages = <Widget>[
       HomeScreen(key: ValueKey('home-${profile.name}'), onOpenSettings: _goToSettings, onOpenSearch: _goToSearch),
       if (hasShorts) ShortsScreen(key: ValueKey('shorts-${profile.name}'), contextType: profile == ProfileType.adult ? 'adult' : 'youtube'),
@@ -80,34 +105,77 @@ class _RootShellState extends State<RootShell> {
       const LibraryScreen(),
       const SettingsScreen(),
     ];
+    final pager = PageView(
+      controller: _pc,
+      onPageChanged: (i) => setState(() => _page = i),
+      children: pages,
+    );
+    final miniPlayer = MiniPlayerBar(
+      onExpand: () {
+        context.read<PlayerSession>().expand();
+        Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+      },
+    );
+    const navDestinations = [
+      NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded), label: 'Home'),
+      NavigationDestination(icon: Icon(Icons.search_rounded), selectedIcon: Icon(Icons.search_rounded), label: 'Search'),
+      NavigationDestination(icon: Icon(Icons.video_library_outlined), selectedIcon: Icon(Icons.video_library_rounded), label: 'Library'),
+      NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings_rounded), label: 'Settings'),
+    ];
+    const railDestinations = [
+      NavigationRailDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded), label: Text('Home')),
+      NavigationRailDestination(icon: Icon(Icons.search_rounded), selectedIcon: Icon(Icons.search_rounded), label: Text('Search')),
+      NavigationRailDestination(icon: Icon(Icons.video_library_outlined), selectedIcon: Icon(Icons.video_library_rounded), label: Text('Library')),
+      NavigationRailDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings_rounded), label: Text('Settings')),
+    ];
+
     return Stack(children: [
-      Scaffold(
-        body: PageView(
-          controller: _pc,
-          onPageChanged: (i) => setState(() => _page = i),
-          children: pages,
+      DesktopInput(
+        onNextTab: () => _stepNav(1),
+        onPrevTab: () => _stepNav(-1),
+        onNextProfile: () => app.cycleProfile(1),
+        onPrevProfile: () => app.cycleProfile(-1),
+        onSearch: _goToSearch,
+        onHome: () => _goToNav(0),
+        onTwoFingerTap: () {
+          final player = context.read<PlayerSession>();
+          if (player.hasVideo) player.togglePlay();
+        },
+        child: Scaffold(
+          body: wide
+              ? Row(children: [
+                  NavigationRail(
+                    selectedIndex: _navIndex,
+                    onDestinationSelected: (i) {
+                      _goToNav(i);
+                      app.maybeIntervalAd();
+                    },
+                    labelType: NavigationRailLabelType.all,
+                    destinations: railDestinations,
+                  ),
+                  const VerticalDivider(width: 1, thickness: 1),
+                  Expanded(
+                    child: Column(children: [
+                      Expanded(child: pager),
+                      miniPlayer,
+                    ]),
+                  ),
+                ])
+              : pager,
+          bottomNavigationBar: wide
+              ? null
+              : Column(mainAxisSize: MainAxisSize.min, children: [
+                  miniPlayer,
+                  NavigationBar(
+                    selectedIndex: _navIndex,
+                    onDestinationSelected: (i) {
+                      _goToNav(i);
+                      app.maybeIntervalAd();
+                    },
+                    destinations: navDestinations,
+                  ),
+                ]),
         ),
-        bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
-          MiniPlayerBar(
-            onExpand: () {
-              context.read<PlayerSession>().expand();
-              Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
-            },
-          ),
-          NavigationBar(
-            selectedIndex: _navIndex,
-            onDestinationSelected: (i) {
-              _goToNav(i);
-              context.read<AppState>().maybeIntervalAd();
-            },
-            destinations: const [
-              NavigationDestination(icon: Icon(Icons.home_outlined), selectedIcon: Icon(Icons.home_rounded), label: 'Home'),
-              NavigationDestination(icon: Icon(Icons.search_rounded), selectedIcon: Icon(Icons.search_rounded), label: 'Search'),
-              NavigationDestination(icon: Icon(Icons.video_library_outlined), selectedIcon: Icon(Icons.video_library_rounded), label: 'Library'),
-              NavigationDestination(icon: Icon(Icons.settings_outlined), selectedIcon: Icon(Icons.settings_rounded), label: 'Settings'),
-            ],
-          ),
-        ]),
       ),
       if (app.showAd && !(profile == ProfileType.adult && !app.adultUnlocked)) AdOverlay(reason: app.adReason, onClose: app.closeAd),
       if (profile == ProfileType.adult && !app.adultUnlocked)

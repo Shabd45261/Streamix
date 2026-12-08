@@ -29,7 +29,7 @@ class _AdOverlayState extends State<AdOverlay> {
     super.initState();
     // Never leave the overlay stuck on "Loading ad..." if the ad network or
     // the media server stops responding.
-    _loadWatchdog = Timer(const Duration(seconds: 12), _fallback);
+    _loadWatchdog = Timer(const Duration(seconds: 20), _fallback);
     _loadAd();
   }
 
@@ -57,39 +57,69 @@ class _AdOverlayState extends State<AdOverlay> {
   static const _ua = 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
   static const _vastHeaders = {'User-Agent': _ua, 'Accept': 'application/xml,text/xml,*/*'};
 
+  // Last creative that actually started playing. Reused when the ad network
+  // returns no fill for a later slot (profile change / 15 minute break).
+  static String? _cachedMedia;
+  static DateTime? _cachedAt;
+  static const _cacheTtl = Duration(minutes: 25);
+
   Future<void> _loadAd() async {
-    try {
-      final media = await _resolveVast('$_vastUrl&cb=${DateTime.now().millisecondsSinceEpoch}', 0);
-      if (media.isEmpty) throw Exception('no media');
-      final vc = VideoPlayerController.networkUrl(Uri.parse(media), httpHeaders: const {'User-Agent': _ua});
-      await vc.initialize().timeout(const Duration(seconds: 15));
-      await vc.play();
-      _loadWatchdog?.cancel();
-      _vc = vc;
-      _loading = false;
-      _seconds = 15;
-      _startTimer();
-      if (mounted) setState(() {});
-    } catch (_) {
-      _loadWatchdog?.cancel();
-      _failed = true;
-      _loading = false;
-      // Never trap the user when the ad network has no fill.
-      _seconds = 4;
-      _startTimer();
-      if (mounted) setState(() {});
+    var candidates = <String>[];
+    for (var attempt = 0; attempt < 3 && candidates.isEmpty; attempt++) {
+      try {
+        candidates = await _resolveVast('$_vastUrl&cb=${DateTime.now().millisecondsSinceEpoch}&a=$attempt', 0);
+      } catch (_) {}
+      if (candidates.isEmpty) {
+        await Future<void>.delayed(Duration(milliseconds: 400 * (attempt + 1)));
+      }
     }
+    final cached = _cachedMedia;
+    final cachedAt = _cachedAt;
+    if (candidates.isEmpty && cached != null && cachedAt != null && DateTime.now().difference(cachedAt) < _cacheTtl) {
+      candidates = [cached];
+    }
+
+    for (final media in candidates.take(4)) {
+      VideoPlayerController? vc;
+      try {
+        vc = VideoPlayerController.networkUrl(
+          Uri.parse(media),
+          httpHeaders: const {'User-Agent': _ua},
+        );
+        await vc.initialize().timeout(const Duration(seconds: 15));
+        await vc.play();
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        if (vc.value.hasError) throw Exception('ad media error');
+        _cachedMedia = media;
+        _cachedAt = DateTime.now();
+        _vc = vc;
+        _loading = false;
+        _seconds = 15;
+        _startTimer();
+        if (mounted) setState(() {});
+        return;
+      } catch (_) {
+        await vc?.dispose();
+      }
+    }
+
+    _failed = true;
+    _loading = false;
+    // Never trap the user when the ad network has no fill.
+    _seconds = 4;
+    _startTimer();
+    if (mounted) setState(() {});
   }
 
-  /// Reads a VAST response, follows one or two wrappers, and returns the
-  /// first playable media URL.
-  Future<String> _resolveVast(String url, int depth) async {
-    if (depth > 2) return '';
+  /// Reads a VAST response, follows one or two wrappers, and returns every
+  /// playable media URL (MP4 first). Untrusted data is treated as data.
+  Future<List<String>> _resolveVast(String url, int depth) async {
+    if (depth > 2) return [];
     final res = await http.get(Uri.parse(url), headers: _vastHeaders).timeout(const Duration(seconds: 8));
-    if (res.statusCode < 200 || res.statusCode >= 300) return '';
+    if (res.statusCode < 200 || res.statusCode >= 300) return [];
     final body = res.body;
     var wrapper = '';
-    final candidates = <String>[];
+    final found = <(int, String)>[];
     try {
       final doc = XmlDocument.parse(body);
       for (final n in doc.findAllElements('VASTAdTagURI')) {
@@ -103,18 +133,25 @@ class _AdOverlayState extends State<AdOverlay> {
         final v = n.innerText.trim();
         if (!v.startsWith('http')) continue;
         final type = (n.getAttribute('type') ?? '').toLowerCase();
-        if (type.contains('mp4') || v.contains('.mp4')) return v;
-        candidates.add(v);
+        if (type.contains('javascript') || type.contains('html') || type.contains('vpaid')) continue;
+        final lower = v.toLowerCase();
+        final score = type.contains('mp4') || lower.contains('.mp4') ? 0 : (type.contains('mpegurl') || lower.contains('.m3u8') ? 1 : 2);
+        found.add((score, v));
       }
     } catch (_) {
       for (final m in RegExp(r'https?://[^\s<"]+').allMatches(body)) {
         final v = m.group(0)!;
-        if (v.contains('.mp4') || v.contains('.m3u8')) candidates.add(v);
+        if (v.contains('.mp4') || v.contains('.m3u8')) found.add((2, v));
       }
     }
-    if (candidates.isNotEmpty) return candidates.first;
+    found.sort((a, b) => a.$1.compareTo(b.$1));
+    final urls = <String>[];
+    for (final f in found) {
+      if (!urls.contains(f.$2)) urls.add(f.$2);
+    }
+    if (urls.isNotEmpty) return urls;
     if (wrapper.isNotEmpty) return _resolveVast(wrapper, depth + 1);
-    return '';
+    return [];
   }
 
   @override
