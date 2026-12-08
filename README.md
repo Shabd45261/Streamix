@@ -42,6 +42,26 @@ flutter build apk --release
 
 The release APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
 
+### Windows desktop
+
+Windows builds need **Visual Studio 2022** with the **Desktop development with C++** workload (MSVC, Windows SDK, CMake and Ninja). This requires administrator rights.
+
+Once the toolchain is installed:
+
+```powershell
+flutter build windows --release
+```
+
+or use the helper script, which also zips the runnable folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1
+```
+
+The executable is `Streamix.exe`, written under `build\windows\x64\runner\Release\`. It must stay next to the `data` folder and DLLs, so distribute the whole Release folder or the generated zip.
+
+Desktop notes: mouse and trackpad dragging is enabled for the pager and the shorts feed. Video playback on Windows is backed by `media_kit` (libmpv) through `video_player_media_kit`; Android keeps the official ExoPlayer implementation.
+
 ### Release signing
 
 The signing key is **not** included in this repository. Create `android/key.properties`:

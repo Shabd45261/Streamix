@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -51,11 +53,15 @@ class _PlayerScreenState extends State<PlayerScreen> {
 
   PlayerSession get session => context.read<PlayerSession>();
 
+  bool get _mobilePlatform => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
+
   @override
   void initState() {
     super.initState();
-    SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (_mobilePlatform) {
+      SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    }
     SystemChannel.keepScreenOn(true);
     _scheduleHide();
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -71,8 +77,10 @@ class _PlayerScreenState extends State<PlayerScreen> {
     _nextTimer?.cancel();
     session.controller?.removeListener(_tick);
     session.removeListener(_onSession);
-    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (_mobilePlatform) {
+      SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    }
     SystemChannel.keepScreenOn(false);
     SystemChannel.setBrightness(0);
     super.dispose();
@@ -93,7 +101,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
   }
 
   Future<void> _minimizeAndPop() async {
-    await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    if (_mobilePlatform) await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     if (session.hasVideo) session.minimize();
     if (mounted) Navigator.of(context).pop();
   }

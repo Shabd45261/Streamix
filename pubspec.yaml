@@ -1,4 +1,4 @@
-﻿name: streamix_app
+name: streamix_app
 description: Streamix - movies, adult, and YouTube in one app.
 publish_to: 'none'
 version: 1.0.0+278
@@ -21,6 +21,8 @@ dependencies:
   url_launcher: ^6.3.1
   shimmer: ^3.0.0
   youtube_explode_dart: ^2.5.0
+  video_player_media_kit: ^2.0.0
+  media_kit_libs_windows_video: ^1.0.11
 
 dev_dependencies:
   flutter_test:
