@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../theme.dart';
@@ -54,39 +55,56 @@ class ProfileSwitcher extends StatelessWidget {
     final app = context.watch<AppState>();
     final key = GlobalKey();
     final p = app.profile;
-    return GestureDetector(
-      key: key,
-      behavior: HitTestBehavior.opaque,
-      onTap: () => _showMenu(context, key),
-      onLongPress: () => _showMenu(context, key),
-      onVerticalDragEnd: (d) {
-        final v = d.primaryVelocity ?? 0;
-        if (v < -80) app.cycleProfile(1); // drag up
-        if (v > 80) app.cycleProfile(-1); // drag down
+    return FocusableActionDetector(
+      shortcuts: const {
+        SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
+        SingleActivator(LogicalKeyboardKey.arrowDown): DirectionalFocusIntent(TraversalDirection.down),
       },
-      child: Tooltip(
-        message: 'Drag up/down or tap to switch profile',
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 200),
-          width: 42,
-          height: 42,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [_color(p), _color(p).withValues(alpha: .45)],
+      actions: {
+        ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
+          _showMenu(context, key);
+          return null;
+        }),
+      },
+      child: Builder(builder: (context) {
+        final focused = Focus.maybeOf(context)?.hasFocus ?? false;
+        return GestureDetector(
+          key: key,
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _showMenu(context, key),
+          onLongPress: () => _showMenu(context, key),
+          onVerticalDragEnd: (d) {
+            final v = d.primaryVelocity ?? 0;
+            if (v < -80) app.cycleProfile(1); // drag up
+            if (v > 80) app.cycleProfile(-1); // drag down
+          },
+          child: Tooltip(
+            message: 'Tap/Select to switch profile. D-pad left/right also cycles profiles.',
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              width: 42,
+              height: 42,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [_color(p), _color(p).withValues(alpha: .45)],
+                ),
+                boxShadow: [BoxShadow(color: _color(p).withValues(alpha: .35), blurRadius: 14, offset: const Offset(0, 4))],
+                border: Border.all(color: focused ? Colors.white : Colors.white.withValues(alpha: .18), width: focused ? 2 : 1),
+              ),
+              child: Text(
+                p.letter,
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Colors.white),
+              ),
             ),
-            boxShadow: [BoxShadow(color: _color(p).withValues(alpha: .35), blurRadius: 14, offset: const Offset(0, 4))],
-            border: Border.all(color: Colors.white.withValues(alpha: .18)),
           ),
-          child: Text(
-            p.letter,
-            style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Colors.white),
-          ),
-        ),
-      ),
+        );
+      }),
     );
   }
 }
