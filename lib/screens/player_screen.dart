@@ -347,6 +347,9 @@ class _PlayerScreenState extends State<PlayerScreen> {
             },
             const SingleActivator(LogicalKeyboardKey.keyF): () => setState(() => _fitMode = _fitMode.next),
             const SingleActivator(LogicalKeyboardKey.keyS): _openSheet,
+            const SingleActivator(LogicalKeyboardKey.keyI, control: true): _openSheet,
+            const SingleActivator(LogicalKeyboardKey.arrowLeft, shift: true): () => session.seekBy(-30),
+            const SingleActivator(LogicalKeyboardKey.arrowRight, shift: true): () => session.seekBy(30),
             const SingleActivator(LogicalKeyboardKey.keyP): _pip,
             const SingleActivator(LogicalKeyboardKey.escape): _minimizeAndPop,
             const SingleActivator(LogicalKeyboardKey.comma): () => session.setSpeed((session.speed - .25).clamp(.5, 2.0)),
@@ -590,7 +593,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       buffered: value?.buffered ?? const [],
                       onChanged: (d) => setState(() => _scrubTarget = d),
                       onChangeEnd: (d) async {
-                        final ok = await session.safeSeek(d);
+                        final ok = await session.seekWithFailover(d);
                         if (!ok && mounted) {
                           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("This stream can't jump to that timestamp.")));
                         }
@@ -609,7 +612,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
                       if (pos < const Duration(seconds: 90))
                         TextButton.icon(
                           onPressed: () async {
-                            final ok = await session.safeSeek(const Duration(seconds: 90));
+                            final ok = await session.seekWithFailover(const Duration(seconds: 90));
                             if (!ok && mounted) {
                               ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("This stream can't skip intro right now.")));
                             }

@@ -12,6 +12,9 @@ class FikfapService {
 
   static String _hex(int n) => List.generate(n, (_) => '0123456789abcdef'[_rand.nextInt(16)]).join();
 
+  static List<ShortItem>? _cachedFeed;
+  static DateTime? _cachedAt;
+
   static Map<String, String> get _headers => {
         'Accept': 'application/json, text/plain, */*',
         'Origin': web,
@@ -20,12 +23,20 @@ class FikfapService {
       };
 
   static Future<List<ShortItem>> feed({int amount = 24, String? afterId}) async {
+    if (afterId == null && _cachedFeed != null && _cachedAt != null && DateTime.now().difference(_cachedAt!).inMinutes < 20) {
+      return _cachedFeed!;
+    }
     try {
       final url = '$api/posts?amount=$amount${afterId != null ? '&afterId=$afterId' : '&_=${DateTime.now().millisecondsSinceEpoch}'}';
       final data = await Http.getJson(url, headers: _headers);
-      return _mapPosts(_list(data));
+      final items = _mapPosts(_list(data));
+      if (afterId == null && items.isNotEmpty) {
+        _cachedFeed = items;
+        _cachedAt = DateTime.now();
+      }
+      return items;
     } catch (_) {
-      return [];
+      return _cachedFeed ?? [];
     }
   }
 

@@ -334,6 +334,7 @@ class AppState extends ChangeNotifier {
   bool adultUnlocked = false;
 
   bool showAd = false;
+  int adSerial = 0;
   String adReason = 'launch';
   DateTime lastAd = DateTime.fromMillisecondsSinceEpoch(0);
   bool ready = false;
@@ -563,6 +564,7 @@ class AppState extends ChangeNotifier {
   void triggerAd(String reason) {
     adReason = reason;
     showAd = true;
+    adSerial++;
     lastAd = DateTime.now();
     notifyListeners();
   }

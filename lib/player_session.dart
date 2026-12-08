@@ -316,8 +316,10 @@ class PlayerSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  void applyResume() {
-    if (controller != null && resumePosition > Duration.zero) controller!.seekTo(resumePosition);
+  Future<void> applyResume() async {
+    if (controller != null && resumePosition > Duration.zero) {
+      if (!await safeSeek(resumePosition)) await controller!.seekTo(Duration.zero);
+    }
     resumePrompt = false;
     notifyListeners();
   }
@@ -383,14 +385,47 @@ class PlayerSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> seekBy(int seconds) async {
+  Future<bool> seekBy(int seconds) async {
     final c = controller;
-    if (c == null) return;
+    if (c == null) return false;
     final target = c.value.position + Duration(seconds: seconds);
     final clamped = target < Duration.zero ? Duration.zero : (target > c.value.duration ? c.value.duration : target);
-    await safeSeek(clamped);
+    final ok = await seekWithFailover(clamped);
     await HapticFeedback.selectionClick();
     notifyListeners();
+    return ok;
+  }
+
+  /// Seeks, and if this source cannot seek, tries up to two other sources
+  /// before restoring the original one. Returns true when the target was
+  /// reached.
+  Future<bool> seekWithFailover(Duration target) async {
+    final c = controller;
+    if (c == null || !c.value.isInitialized) return false;
+    final clamped = target > c.value.duration ? c.value.duration : (target < Duration.zero ? Duration.zero : target);
+    if (await safeSeek(clamped)) return true;
+    if (streams.length < 2 || item == null) return false;
+    final original = streamIndex;
+    final tried = <int>{original};
+    var next = _nextCandidate(original, tried);
+    var attempts = 0;
+    switchingSource = true;
+    notifyListeners();
+    while (next >= 0 && attempts < 2) {
+      attempts++;
+      tried.add(next);
+      await open(item!, streams[next].url, headers: streams[next].headers, qualities: streams, episode: currentEpisode, startAt: clamped, recordHistory: false);
+      if (controller != null && await safeSeek(clamped)) {
+        switchingSource = false;
+        notifyListeners();
+        return true;
+      }
+      next = _nextCandidate(next, tried);
+    }
+    await open(item!, streams[original].url, headers: streams[original].headers, qualities: streams, episode: currentEpisode, recordHistory: false);
+    switchingSource = false;
+    notifyListeners();
+    return false;
   }
 
   /// Seeks, verifies the position actually moved, and restores the previous

@@ -143,13 +143,13 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
 
   Future<void> _playVideo(MediaItem v) async {
     showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final url = await YoutubeService.streamUrl(v.id);
+    final options = await YoutubeService.streamOptions(v.id);
     if (mounted) Navigator.pop(context);
-    if (url.isEmpty || !mounted) {
+    if (options.isEmpty || !mounted) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not resolve this video stream.')));
       return;
     }
-    await context.read<PlayerSession>().open(v, url);
+    await context.read<PlayerSession>().open(v, options.first.url, qualities: options);
     if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 

@@ -85,7 +85,12 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
 
     try {
       if (item.type == 'youtube' || item.type == 'short') {
-        url = item.streamUrl.isNotEmpty ? item.streamUrl : await YoutubeService.streamUrl(item.id);
+        if (item.streamUrl.isNotEmpty) {
+          url = item.streamUrl;
+        } else {
+          qualities = await YoutubeService.streamOptions(item.id);
+          if (qualities.isNotEmpty) url = qualities.first.url;
+        }
       } else if (item.type == 'adult') {
         if (item.streamUrl.isNotEmpty) {
           url = item.streamUrl;

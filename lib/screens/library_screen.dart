@@ -78,13 +78,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
       }
       await session.open(item, streams.first.url, headers: streams.first.headers, qualities: streams, startAt: startAt);
     } else {
-      final url = item.streamUrl.isNotEmpty ? item.streamUrl : await _withLoading(() => YoutubeService.streamUrl(item.id));
+      List<StreamOption> options = [];
+      String? url = item.streamUrl;
+      if (url.isEmpty) {
+        options = await _withLoading(() => YoutubeService.streamOptions(item.id)) ?? [];
+        if (options.isNotEmpty) url = options.first.url;
+      }
       if (!mounted) return;
-      if (url == null || url.isEmpty) {
+      if (url.isEmpty) {
         _snack('Could not resolve this YouTube stream.');
         return;
       }
-      await session.open(item, url, startAt: startAt);
+      await session.open(item, url, startAt: startAt, qualities: options);
     }
     nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }

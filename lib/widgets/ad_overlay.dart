@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import 'package:xml/xml.dart';
 import '../theme.dart';
@@ -61,9 +62,31 @@ class _AdOverlayState extends State<AdOverlay> {
   // returns no fill for a later slot (profile change / 15 minute break).
   static String? _cachedMedia;
   static DateTime? _cachedAt;
-  static const _cacheTtl = Duration(minutes: 25);
+  static bool _cacheLoaded = false;
+
+  static Future<void> _ensureCacheLoaded() async {
+    if (_cacheLoaded) return;
+    _cacheLoaded = true;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      _cachedMedia = sp.getString('ad_cached_media');
+      final ts = sp.getInt('ad_cached_at');
+      if (ts != null) _cachedAt = DateTime.fromMillisecondsSinceEpoch(ts);
+    } catch (_) {}
+  }
+
+  static Future<void> _saveCache(String media) async {
+    _cachedMedia = media;
+    _cachedAt = DateTime.now();
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString('ad_cached_media', media);
+      await sp.setInt('ad_cached_at', _cachedAt!.millisecondsSinceEpoch);
+    } catch (_) {}
+  }
 
   Future<void> _loadAd() async {
+    await _ensureCacheLoaded();
     var candidates = <String>[];
     for (var attempt = 0; attempt < 3 && candidates.isEmpty; attempt++) {
       try {
@@ -74,8 +97,9 @@ class _AdOverlayState extends State<AdOverlay> {
       }
     }
     final cached = _cachedMedia;
-    final cachedAt = _cachedAt;
-    if (candidates.isEmpty && cached != null && cachedAt != null && DateTime.now().difference(cachedAt) < _cacheTtl) {
+    if (candidates.isEmpty && cached != null) {
+      // Reuse the last creative that actually played. If it has expired the
+      // initialize below fails and the house fallback is shown instead.
       candidates = [cached];
     }
 
@@ -90,8 +114,7 @@ class _AdOverlayState extends State<AdOverlay> {
         await vc.play();
         await Future<void>.delayed(const Duration(milliseconds: 500));
         if (vc.value.hasError) throw Exception('ad media error');
-        _cachedMedia = media;
-        _cachedAt = DateTime.now();
+        _saveCache(media);
         _vc = vc;
         _loading = false;
         _seconds = 15;

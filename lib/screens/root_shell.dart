@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../player_session.dart';
+import '../services/fikfap.dart';
 import '../services/system_privacy.dart';
+import '../services/youtube.dart';
 import '../services/update_service.dart';
 import '../widgets/ad_overlay.dart';
 import '../widgets/desktop_input.dart';
@@ -50,6 +52,12 @@ class _RootShellState extends State<RootShell> {
       _lastProfile = profile;
       _page = 0;
       SystemPrivacy.setSecure(profile == ProfileType.adult);
+      // Warm the shorts feed so opening the shorts window is instant.
+      if (profile == ProfileType.adult) {
+        FikfapService.feed(amount: 30);
+      } else if (profile == ProfileType.youtube) {
+        YoutubeService.shortsFeed();
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_pc.hasClients) _pc.jumpToPage(0);
       });
@@ -82,6 +90,10 @@ class _RootShellState extends State<RootShell> {
     _pc.animateToPage(target, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
   }
 
+  void _goToShorts() {
+    if (_hasShortsPage) _pc.animateToPage(1, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
+  }
+
   void _goToSearch() {
     final target = _hasShortsPage ? 2 : 1;
     _pc.animateToPage(target, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
@@ -99,7 +111,7 @@ class _RootShellState extends State<RootShell> {
     final hasShorts = profile != ProfileType.movies;
     final wide = MediaQuery.of(context).size.width >= 900;
     final pages = <Widget>[
-      HomeScreen(key: ValueKey('home-${profile.name}'), onOpenSettings: _goToSettings, onOpenSearch: _goToSearch),
+      HomeScreen(key: ValueKey('home-${profile.name}'), onOpenSettings: _goToSettings, onOpenSearch: _goToSearch, onOpenShorts: _goToShorts),
       if (hasShorts) ShortsScreen(key: ValueKey('shorts-${profile.name}'), contextType: profile == ProfileType.adult ? 'adult' : 'youtube'),
       SearchScreen(key: ValueKey('search-${profile.name}')),
       const LibraryScreen(),
@@ -177,7 +189,7 @@ class _RootShellState extends State<RootShell> {
                 ]),
         ),
       ),
-      if (app.showAd && !(profile == ProfileType.adult && !app.adultUnlocked)) AdOverlay(reason: app.adReason, onClose: app.closeAd),
+      if (app.showAd && !(profile == ProfileType.adult && !app.adultUnlocked)) AdOverlay(key: ValueKey('ad-${app.adSerial}'), reason: app.adReason, onClose: app.closeAd),
       if (profile == ProfileType.adult && !app.adultUnlocked)
         const Positioned.fill(child: PrivacyLock()),
     ]);

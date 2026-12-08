@@ -249,7 +249,13 @@ class YoutubeService {
     return lists.expand((e) => e).toList();
   }
 
+  static List<ShortItem>? _shortsCache;
+  static DateTime? _shortsAt;
+
   static Future<List<ShortItem>> shortsFeed() async {
+    if (_shortsCache != null && _shortsAt != null && DateTime.now().difference(_shortsAt!).inMinutes < 15) {
+      return _shortsCache!;
+    }
     final queries = ['#shorts viral', '#shorts funny', '#shorts dance', '#shorts trending'];
     final lists = await Future.wait(queries.map((q) => search(q)));
     final seen = <String>{};
@@ -267,6 +273,10 @@ class YoutubeService {
         views: v.views,
         source: 'youtube',
       ));
+    }
+    if (out.isNotEmpty) {
+      _shortsCache = out;
+      _shortsAt = DateTime.now();
     }
     return out;
   }
@@ -351,6 +361,28 @@ class YoutubeService {
     } catch (_) {
       return null;
     }
+  }
+
+  /// All playable qualities for a video: adaptive HLS first, then the muxed
+  /// (video+audio) renditions sorted by resolution.
+  static Future<List<StreamOption>> streamOptions(String videoId) async {
+    final out = <StreamOption>[];
+    try {
+      final manifest = await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 20));
+      if (manifest.hls.isNotEmpty) {
+        out.add(StreamOption(url: manifest.hls.first.url.toString(), label: 'Auto (HLS)', quality: 10000));
+      }
+      int heightOf(StreamInfo s) {
+        final label = (s as dynamic).qualityLabel as String? ?? '';
+        return int.tryParse(RegExp(r'(\d+)p').firstMatch(label)?.group(1) ?? '') ?? 0;
+      }
+      final muxed = manifest.muxed.toList()..sort((a, b) => heightOf(b).compareTo(heightOf(a)));
+      for (final s in muxed) {
+        final h = heightOf(s);
+        out.add(StreamOption(url: s.url.toString(), label: h > 0 ? '${h}p (muxed)' : 'Muxed', quality: h));
+      }
+    } catch (_) {}
+    return out;
   }
 
   static Future<String> streamUrl(String videoId) async {

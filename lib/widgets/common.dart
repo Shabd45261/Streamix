@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shimmer/shimmer.dart';
 import '../models.dart';
+import '../services/youtube.dart';
 import '../theme.dart';
 
 class NetImage extends StatelessWidget {
@@ -85,6 +86,47 @@ class Avatar extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Channel avatar that resolves the channel logo lazily and caches it.
+/// Used where the list item only carries a channel id (home rows, shorts).
+class ChannelAvatar extends StatefulWidget {
+  final String channelId;
+  final String avatarUrl;
+  final String name;
+  final double radius;
+  final bool lookup;
+  const ChannelAvatar({super.key, required this.channelId, required this.name, this.avatarUrl = '', this.radius = 14, this.lookup = true});
+
+  @override
+  State<ChannelAvatar> createState() => _ChannelAvatarState();
+}
+
+class _ChannelAvatarState extends State<ChannelAvatar> {
+  String _url = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _url = widget.avatarUrl;
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant ChannelAvatar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.avatarUrl != widget.avatarUrl && widget.avatarUrl.isNotEmpty) _url = widget.avatarUrl;
+    if (oldWidget.channelId != widget.channelId) _load();
+  }
+
+  Future<void> _load() async {
+    if (!widget.lookup || _url.isNotEmpty || widget.channelId.isEmpty) return;
+    final url = await YoutubeService.channelAvatar(widget.channelId);
+    if (mounted && url.isNotEmpty) setState(() => _url = url);
+  }
+
+  @override
+  Widget build(BuildContext context) => Avatar(url: _url, name: widget.name, radius: widget.radius);
 }
 
 class SectionTitle extends StatelessWidget {
@@ -186,7 +228,7 @@ class VideoCard extends StatelessWidget {
             const SizedBox(height: 8),
             if (isYt)
               Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                _channelTap(Avatar(url: item.channelAvatar, name: item.channelName, radius: 15)),
+                _channelTap(ChannelAvatar(channelId: item.channelId, avatarUrl: item.channelAvatar, name: item.channelName, radius: 15)),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -351,7 +393,7 @@ class ShortCard extends StatelessWidget {
                 Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, height: 1.2)),
                 const SizedBox(height: 5),
                 Row(children: [
-                  Avatar(url: item.channelAvatar, name: item.channelName, radius: 8),
+                  ChannelAvatar(channelId: item.channelId, avatarUrl: item.channelAvatar, name: item.channelName, radius: 8, lookup: item.source == 'youtube'),
                   const SizedBox(width: 5),
                   Expanded(child: Text(item.channelName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, color: AppColors.muted))),
                 ]),
@@ -369,7 +411,7 @@ class ShortCard extends StatelessWidget {
 }
 
 /// Material 3 multi-browse carousel hero.
-class HeroCarousel extends StatelessWidget {
+class HeroCarousel extends StatefulWidget {
   final List<MediaItem> items;
   final void Function(MediaItem) onTap;
   final void Function(MediaItem)? onPlay;
@@ -377,20 +419,82 @@ class HeroCarousel extends StatelessWidget {
   const HeroCarousel({super.key, required this.items, required this.onTap, this.onPlay, this.height = 330});
 
   @override
+  State<HeroCarousel> createState() => _HeroCarouselState();
+}
+
+class _HeroCarouselState extends State<HeroCarousel> {
+  final _controller = CarouselController();
+  final _focusNode = FocusNode();
+  int _index = 0;
+  bool _focused = false;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  void _move(int delta) {
+    if (widget.items.isEmpty) return;
+    final next = (_index + delta).clamp(0, widget.items.length - 1);
+    if (next == _index) return;
+    setState(() => _index = next);
+    _controller.animateToItem(next, duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _move(1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _move(-1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.space) {
+      if (widget.items.isNotEmpty) widget.onTap(widget.items[_index.clamp(0, widget.items.length - 1)]);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (items.isEmpty) return const SizedBox.shrink();
-    return SizedBox(
-      height: height,
-      child: CarouselView.weighted(
-        flexWeights: const [7, 2],
-        onTap: (i) => onTap(items[i]),
-        children: [
-          for (final item in items)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              child: _HeroCard(item: item, onTap: () => onTap(item), onPlay: () => (onPlay ?? onTap)(item)),
-            ),
-        ],
+    if (widget.items.isEmpty) return const SizedBox.shrink();
+    return Focus(
+      focusNode: _focusNode,
+      onKeyEvent: _onKey,
+      onFocusChange: (v) => setState(() => _focused = v),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        decoration: BoxDecoration(
+          border: Border.all(color: _focused ? AppColors.accent : Colors.transparent, width: 2),
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: SizedBox(
+          height: widget.height,
+          child: CarouselView.weighted(
+            controller: _controller,
+            flexWeights: const [7, 2],
+            onIndexChanged: (i) {
+              if (i != _index) setState(() => _index = i);
+            },
+            onTap: (i) {
+              setState(() => _index = i);
+              widget.onTap(widget.items[i]);
+            },
+            children: [
+              for (final item in widget.items)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: _HeroCard(item: item, onTap: () => widget.onTap(item), onPlay: () => (widget.onPlay ?? widget.onTap)(item)),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }

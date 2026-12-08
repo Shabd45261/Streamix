@@ -59,11 +59,47 @@ class _ShortsScreenState extends State<ShortsScreen> {
   void initState() {
     super.initState();
     _pc = PageController(initialPage: widget.initialIndex);
+    HardwareKeyboard.instance.addHandler(_handleKey);
     _load();
+  }
+
+  bool _handleKey(KeyEvent event) {
+    if (searching || !mounted) return false;
+    if (ModalRoute.of(context)?.isCurrent != true) return false;
+    final key = event.logicalKey;
+    if (event is KeyDownEvent || event is KeyRepeatEvent) {
+      if (key == LogicalKeyboardKey.arrowDown) {
+        _nextPage();
+        return true;
+      }
+      if (key == LogicalKeyboardKey.arrowUp) {
+        _prevPage();
+        return true;
+      }
+    }
+    if (event is! KeyDownEvent) return false;
+    if (key == LogicalKeyboardKey.space) {
+      _togglePlay();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyL) {
+      _like();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.keyD) {
+      _dislike();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      Navigator.of(context).maybePop();
+      return true;
+    }
+    return false;
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleKey);
     _recordWatch(current);
     _disposeControllers();
     _pc.dispose();
@@ -373,7 +409,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
   @override
   Widget build(BuildContext context) {
     final isAdult = ctx == 'adult';
-    return _withKeyboard(Scaffold(
+    return Scaffold(
       backgroundColor: Colors.black,
       body: Stack(children: [
         if (loading)
@@ -514,24 +550,6 @@ class _ShortsScreenState extends State<ShortsScreen> {
             ),
           ),
       ]),
-    ));
-  }
-
-  Widget _withKeyboard(Widget child) {
-    if (searching) return child;
-    return Focus(
-      autofocus: true,
-      child: CallbackShortcuts(
-        bindings: {
-          const SingleActivator(LogicalKeyboardKey.space): _togglePlay,
-          const SingleActivator(LogicalKeyboardKey.arrowUp): _prevPage,
-          const SingleActivator(LogicalKeyboardKey.arrowDown): _nextPage,
-          const SingleActivator(LogicalKeyboardKey.keyL): _like,
-          const SingleActivator(LogicalKeyboardKey.keyD): _dislike,
-          const SingleActivator(LogicalKeyboardKey.escape): () => Navigator.of(context).maybePop(),
-        },
-        child: child,
-      ),
     );
   }
 

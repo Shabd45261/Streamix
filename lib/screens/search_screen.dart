@@ -106,10 +106,10 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Future<void> _playYoutube(MediaItem m) async {
     showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final url = await YoutubeService.streamUrl(m.id);
+    final options = await YoutubeService.streamOptions(m.id);
     if (mounted) Navigator.pop(context);
-    if (url.isEmpty || !mounted) return;
-    await context.read<PlayerSession>().open(m, url);
+    if (options.isEmpty || !mounted) return;
+    await context.read<PlayerSession>().open(m, options.first.url, qualities: options);
     if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 

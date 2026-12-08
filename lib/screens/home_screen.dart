@@ -17,12 +17,12 @@ import '../widgets/stream_picker.dart';
 import 'channel_screen.dart';
 import 'detail_screen.dart';
 import 'player_screen.dart';
-import 'shorts_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final VoidCallback onOpenSettings;
   final VoidCallback onOpenSearch;
-  const HomeScreen({super.key, required this.onOpenSettings, required this.onOpenSearch});
+  final VoidCallback onOpenShorts;
+  const HomeScreen({super.key, required this.onOpenSettings, required this.onOpenSearch, required this.onOpenShorts});
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
@@ -238,6 +238,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ]),
         ]),
         const Spacer(),
+        IconButton(tooltip: 'Shorts', icon: const Icon(Icons.slideshow_rounded), onPressed: widget.onOpenShorts),
         IconButton(icon: const Icon(Icons.search_rounded), onPressed: widget.onOpenSearch),
       ]),
     );
@@ -310,14 +311,7 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.push(context, MaterialPageRoute(builder: (_) => _RowListScreen(title: row.title, items: row.items)));
   }
 
-  void _openShorts() {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (_) => ShortsScreen(contextType: context.read<AppState>().profile == ProfileType.adult ? 'adult' : 'youtube'),
-      ),
-    );
-  }
+  void _openShorts() => widget.onOpenShorts();
 
   void _openChannel(MediaItem m) {
     Navigator.push(
@@ -372,18 +366,22 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
+    List<StreamOption> options = [];
     var url = m.streamUrl;
-    if (url.isEmpty && m.id.isNotEmpty) url = await YoutubeService.streamUrl(m.id);
+    if (url.isEmpty && m.id.isNotEmpty) {
+      options = await YoutubeService.streamOptions(m.id);
+      if (options.isNotEmpty) url = options.first.url;
+    }
     if (context.mounted) Navigator.pop(context);
     if (url.isEmpty) {
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No playable stream found.')));
       return;
     }
     if (!context.mounted) return;
-    final headers = url.contains('fikfap') || context.read<AppState>().profile == ProfileType.adult
+    final headers = url.contains('fikfap') || m.type == 'adult'
         ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
         : <String, String>{};
-    await context.read<PlayerSession>().open(m, url, headers: headers);
+    await context.read<PlayerSession>().open(m, url, headers: headers, qualities: options);
     if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 }
