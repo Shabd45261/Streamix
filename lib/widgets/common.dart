@@ -68,6 +68,7 @@ class Avatar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final initial = name.replaceFirst('@', '').trim();
+    final letter = initial.isNotEmpty ? initial[0].toUpperCase() : '?';
     final headers = (url.contains('fikfap') || url.contains('bcdn') || url.contains('b-cdn') || url.contains('redgifs'))
         ? const {
             'Referer': 'https://fikfap.com/',
@@ -75,13 +76,15 @@ class Avatar extends StatelessWidget {
             'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
           }
         : null;
+    // foregroundImage draws over the child, so the letter is only visible
+    // as a fallback when there is no image or it fails to load.
     return CircleAvatar(
       radius: radius,
       backgroundColor: AppColors.surface2,
-      backgroundImage: url.isNotEmpty ? CachedNetworkImageProvider(url, headers: headers) : null,
-      onBackgroundImageError: url.isNotEmpty ? (_, __) {} : null,
+      foregroundImage: url.isNotEmpty ? CachedNetworkImageProvider(url, headers: headers) : null,
+      onForegroundImageError: url.isNotEmpty ? (_, __) {} : null,
       child: Text(
-        initial.isNotEmpty ? initial[0].toUpperCase() : '?',
+        letter,
         style: TextStyle(fontSize: radius * .8, fontWeight: FontWeight.w700, color: AppColors.text),
       ),
     );
@@ -96,7 +99,7 @@ class ChannelAvatar extends StatefulWidget {
   final String name;
   final double radius;
   final bool lookup;
-  const ChannelAvatar({super.key, required this.channelId, required this.name, this.avatarUrl = '', this.radius = 14, this.lookup = true});
+  const ChannelAvatar({super.key, required this.channelId, required this.name, this.avatarUrl = '', this.radius = 14, this.lookup = false});
 
   @override
   State<ChannelAvatar> createState() => _ChannelAvatarState();

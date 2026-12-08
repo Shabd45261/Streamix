@@ -29,16 +29,9 @@ class _RootShellState extends State<RootShell> {
   late final PageController _pc = PageController();
   int _page = 0;
   ProfileType? _lastProfile;
-  Timer? _adTimer;
-
   @override
   void initState() {
     super.initState();
-    // The 15-minute ad break must fire even when the user never taps the
-    // bottom navigation.
-    _adTimer = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (mounted) context.read<AppState>().maybeIntervalAd();
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) UpdateService.checkAndPrompt(context);
     });
@@ -66,7 +59,6 @@ class _RootShellState extends State<RootShell> {
 
   @override
   void dispose() {
-    _adTimer?.cancel();
     SystemPrivacy.setSecure(false);
     _pc.dispose();
     super.dispose();
@@ -160,7 +152,6 @@ class _RootShellState extends State<RootShell> {
                     selectedIndex: _navIndex,
                     onDestinationSelected: (i) {
                       _goToNav(i);
-                      app.maybeIntervalAd();
                     },
                     labelType: NavigationRailLabelType.all,
                     destinations: railDestinations,
@@ -182,14 +173,28 @@ class _RootShellState extends State<RootShell> {
                     selectedIndex: _navIndex,
                     onDestinationSelected: (i) {
                       _goToNav(i);
-                      app.maybeIntervalAd();
                     },
                     destinations: navDestinations,
                   ),
                 ]),
         ),
       ),
-      if (app.showAd && !(profile == ProfileType.adult && !app.adultUnlocked)) AdOverlay(key: ValueKey('ad-${app.adSerial}'), reason: app.adReason, onClose: app.closeAd),
+      if (app.showAd && !(profile == ProfileType.adult && !app.adultUnlocked))
+        AdOverlay(
+          key: ValueKey('ad-${app.adSerial}'),
+          reason: app.adReason,
+          onClose: () {
+            final wasVideo = app.adReason == 'video';
+            app.closeAd();
+            if (wasVideo) {
+              final p = context.read<PlayerSession>();
+              final c = p.controller;
+              if (c != null && c.value.isInitialized && !c.value.isPlaying) {
+                c.play();
+              }
+            }
+          },
+        ),
       if (profile == ProfileType.adult && !app.adultUnlocked)
         const Positioned.fill(child: PrivacyLock()),
     ]);

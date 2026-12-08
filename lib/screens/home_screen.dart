@@ -107,7 +107,25 @@ class _HomeScreenState extends State<HomeScreen> {
         }
         if (rows.isEmpty) rows = _chunk(shortsMedia, 10, ['New', 'Trending', 'Popular', 'More', 'For You']);
         rows = await _rankRows('adult', rows);
-        hero = (rows.isNotEmpty ? rows.first.items : shortsMedia).take(8).toList();
+        // Hero: mix from across rows so it doesn't duplicate a single row.
+        final heroSeen = <String>{};
+        final heroMixed = <MediaItem>[];
+        for (final row in rows) {
+          for (final m in row.items) {
+            if (heroSeen.add(m.id)) {
+              heroMixed.add(m);
+              break;
+            }
+          }
+        }
+        for (final row in rows) {
+          for (final m in row.items) {
+            if (heroSeen.add(m.id)) heroMixed.add(m);
+            if (heroMixed.length >= 10) break;
+          }
+          if (heroMixed.length >= 10) break;
+        }
+        hero = heroMixed.isNotEmpty ? heroMixed.take(8).toList() : (rows.isNotEmpty ? rows.first.items.take(8).toList() : shortsMedia.take(8).toList());
       }
     } catch (e) {
       error = e.toString();

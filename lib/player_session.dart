@@ -78,6 +78,10 @@ class PlayerSession extends ChangeNotifier {
     item = media;
     currentEpisode = episode;
     FeedEngine.instance.recordOpen(FeedEngine.profileForType(media.type), id: media.id, title: media.title, channel: media.channelName);
+    // Pre-roll ad for every video play (not shorts, not trailers, not internal source switches).
+    if (recordHistory && !media.id.startsWith('trailer-')) {
+      appState.triggerVideoAd();
+    }
     if (recordHistory && !media.id.startsWith('trailer-')) {
       final historyId = episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id;
       final historyTitle = episode != null ? '${media.title} ? S${episode.season}E${episode.episode}' : media.title;
@@ -144,6 +148,10 @@ class PlayerSession extends ChangeNotifier {
           }
         }
         await candidate.play();
+        // Don't play behind a pre-roll ad.
+        if (appState.showAd) {
+          await candidate.pause();
+        }
         await loadAudioTracks();
         _startSaveTimer();
         error = null;

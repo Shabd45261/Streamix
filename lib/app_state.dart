@@ -336,6 +336,7 @@ class AppState extends ChangeNotifier {
   bool showAd = false;
   int adSerial = 0;
   String adReason = 'launch';
+  String? adClickUrl;
   DateTime lastAd = DateTime.fromMillisecondsSinceEpoch(0);
   bool ready = false;
   SharedPreferences? _sp;
@@ -373,7 +374,16 @@ class AppState extends ChangeNotifier {
     _migrateLegacy(sp);
     ready = true;
     notifyListeners();
-    // One compulsory ad per app launch. It is hidden until the app is ready.
+    // One launch ad per day.
+    _triggerLaunchAdOncePerDay();
+  }
+
+  void _triggerLaunchAdOncePerDay() {
+    final today = DateTime.now();
+    final key = '${today.year}-${today.month}-${today.day}';
+    final last = _sp?.getString('launch_ad_day');
+    if (last == key) return;
+    _sp?.setString('launch_ad_day', key);
     triggerAd('launch');
   }
 
@@ -548,7 +558,6 @@ class AppState extends ChangeNotifier {
     profile = p;
     await _sp?.setString('profile', p.name);
     notifyListeners();
-    triggerAd('profile_change');
   }
 
   Future<void> setHidden(ProfileType p, bool v) async {
@@ -569,15 +578,21 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void maybeIntervalAd() {
-    if (showAd) return;
-    // lastAd starts at the Unix epoch; don't treat that as "15 minutes ago".
-    if (lastAd.year < 2000) return;
-    if (DateTime.now().difference(lastAd).inMinutes >= 15) triggerAd('interval');
+  /// Pre-roll ad before a video plays. Not used for shorts.
+  void triggerVideoAd() {
+    triggerAd('video');
   }
+
+  void setAdClickUrl(String? url) {
+    adClickUrl = url;
+  }
+
+  // Kept as no-op for older call sites; interval/profile ads removed.
+  void maybeIntervalAd() {}
 
   void closeAd() {
     showAd = false;
+    adClickUrl = null;
     notifyListeners();
   }
 

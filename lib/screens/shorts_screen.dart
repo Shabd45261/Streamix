@@ -148,6 +148,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _ensure(current);
       _ensure(current + 1);
       _ensure(current + 2);
+      _ensure(current + 3);
       _prefetch(current);
     });
   }
@@ -156,8 +157,17 @@ class _ShortsScreenState extends State<ShortsScreen> {
   /// pages start instantly.
   void _prefetch(int index) {
     if (ctx != 'youtube') return;
-    for (var k = index; k < index + 8 && k < items.length; k++) {
-      if (items[k].streamUrl.isEmpty) YoutubeService.streamUrl(items[k].id);
+    for (var k = index; k < index + 10 && k < items.length; k++) {
+      final item = items[k];
+      if (item.streamUrl.isEmpty) {
+        YoutubeService.streamUrl(item.id).then((url) {
+          if (!mounted || url.isEmpty) return;
+          final idx = items.indexWhere((s) => s.id == item.id);
+          if (idx >= 0 && items[idx].streamUrl.isEmpty) {
+            items[idx] = items[idx].copyWith(streamUrl: url);
+          }
+        });
+      }
     }
   }
 
@@ -306,9 +316,8 @@ class _ShortsScreenState extends State<ShortsScreen> {
   }
 
   void _prune(int keep) {
-    // Sliding cache window: one short behind, two ahead. Older pages are
-    // disposed as the window moves, like unloading far-away chunks.
-    final remove = _controllers.keys.where((k) => k < keep - 1 || k > keep + 2).toList();
+    // Sliding cache window: one behind, three ahead for smoother scrolling.
+    final remove = _controllers.keys.where((k) => k < keep - 1 || k > keep + 3).toList();
     for (final k in remove) {
       _controllers[k]?.dispose();
       _controllers.remove(k);
@@ -327,6 +336,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _ensure(i);
     _ensure(i + 1);
     _ensure(i + 2);
+    _ensure(i + 3);
     if (i > 0) _ensure(i - 1);
     _prefetch(i);
     _loadAvatar(i);
@@ -586,7 +596,12 @@ class _ShortsScreenState extends State<ShortsScreen> {
     final commentCount = item.comments.isNotEmpty ? item.comments : _fakeCount('${item.id}c', 400);
     return GestureDetector(
       onDoubleTap: _like,
-      child: Stack(fit: StackFit.expand, children: [
+      child: ColoredBox(
+        color: Colors.black,
+        child: Center(
+          child: AspectRatio(
+            aspectRatio: 9 / 16,
+            child: Stack(fit: StackFit.expand, children: [
         if (ready)
           GestureDetector(
             onTap: () {
@@ -740,6 +755,9 @@ class _ShortsScreenState extends State<ShortsScreen> {
             ),
           ),
       ]),
+          ),
+        ),
+      ),
     );
   }
 

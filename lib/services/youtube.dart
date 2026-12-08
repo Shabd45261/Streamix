@@ -36,7 +36,7 @@ class YoutubeService {
     }
   }
 
-  static Future<List<MediaItem>> search(String query, {bool withChannelAvatars = false}) async {
+  static Future<List<MediaItem>> search(String query, {bool withChannelAvatars = true}) async {
     final videos = await _searchVideos(query);
     if (videos.isEmpty) return [];
     var items = videos.map(_video).toList();
@@ -161,7 +161,7 @@ class YoutubeService {
     for (final m in items) {
       if (m.channelId.isEmpty || _avatarCache.containsKey(m.channelId)) continue;
       ids.add(m.channelId);
-      if (ids.length >= 6) break;
+      if (ids.length >= 10) break;
     }
     final list = ids.toList();
     await Future.wait(list.map((id) async {
@@ -367,45 +367,69 @@ class YoutubeService {
   /// (video+audio) renditions sorted by resolution.
   static Future<List<StreamOption>> streamOptions(String videoId) async {
     final out = <StreamOption>[];
-    try {
-      final manifest = await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 20));
-      if (manifest.hls.isNotEmpty) {
-        out.add(StreamOption(url: manifest.hls.first.url.toString(), label: 'Auto (HLS)', quality: 10000));
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final yt = attempt == 0 ? _yt : YoutubeExplode();
+        final manifest = await yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 20));
+        if (attempt == 1) yt.close();
+        // Prefer muxed (video+audio) for reliability; HLS as an option too.
+        final muxed = manifest.muxed.toList()
+          ..sort((a, b) => b.videoResolution.height.compareTo(a.videoResolution.height));
+        for (final s in muxed) {
+          final h = s.videoResolution.height;
+          final label = s.qualityLabel.isNotEmpty ? s.qualityLabel : (h > 0 ? '${h}p' : 'Muxed');
+          final url = s.url.toString();
+          if (url.isEmpty) continue;
+          out.add(StreamOption(url: url, label: '$label (muxed)', quality: h));
+        }
+        if (manifest.hls.isNotEmpty) {
+          final hls = manifest.hls.first.url.toString();
+          if (hls.isNotEmpty) out.insert(0, StreamOption(url: hls, label: 'Auto (HLS)', quality: 10000));
+        }
+        if (out.isNotEmpty) {
+          _streamCache[videoId] = out.first.url;
+          return out;
+        }
+      } catch (_) {
+        // retry with a fresh client
       }
-      int heightOf(StreamInfo s) {
-        final label = (s as dynamic).qualityLabel as String? ?? '';
-        return int.tryParse(RegExp(r'(\d+)p').firstMatch(label)?.group(1) ?? '') ?? 0;
-      }
-      final muxed = manifest.muxed.toList()..sort((a, b) => heightOf(b).compareTo(heightOf(a)));
-      for (final s in muxed) {
-        final h = heightOf(s);
-        out.add(StreamOption(url: s.url.toString(), label: h > 0 ? '${h}p (muxed)' : 'Muxed', quality: h));
-      }
-    } catch (_) {}
+    }
+    final url = await streamUrl(videoId, forceRefresh: true);
+    if (url.isNotEmpty) out.add(StreamOption(url: url, label: 'Auto', quality: 0));
     return out;
   }
 
-  static Future<String> streamUrl(String videoId) async {
-    final cached = _streamCache[videoId];
-    if (cached != null && cached.isNotEmpty) return cached;
-    try {
-      final manifest = await _yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 15));
-      if (manifest.hls.isNotEmpty) {
-        final hls = manifest.hls.first.url.toString();
-        _streamCache[videoId] = hls;
-        return hls;
-      }
-      if (manifest.muxed.isNotEmpty) {
-        final url = manifest.muxed.withHighestBitrate().url.toString();
-        _streamCache[videoId] = url;
-        return url;
-      }
-      if (manifest.videoOnly.isNotEmpty) {
-        final url = manifest.videoOnly.withHighestBitrate().url.toString();
-        _streamCache[videoId] = url;
-        return url;
-      }
-    } catch (_) {}
+  static Future<String> streamUrl(String videoId, {bool forceRefresh = false}) async {
+    if (!forceRefresh) {
+      final cached = _streamCache[videoId];
+      if (cached != null && cached.isNotEmpty) return cached;
+    }
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        final yt = attempt == 0 ? _yt : YoutubeExplode();
+        final manifest = await yt.videos.streamsClient.getManifest(videoId).timeout(const Duration(seconds: 15));
+        if (attempt == 1) yt.close();
+        if (manifest.muxed.isNotEmpty) {
+          final url = manifest.muxed.withHighestBitrate().url.toString();
+          if (url.isNotEmpty) {
+            _streamCache[videoId] = url;
+            return url;
+          }
+        }
+        if (manifest.hls.isNotEmpty) {
+          final hls = manifest.hls.first.url.toString();
+          if (hls.isNotEmpty) {
+            _streamCache[videoId] = hls;
+            return hls;
+          }
+        }
+        final audioVideo = manifest.audioOnly.isNotEmpty && manifest.videoOnly.isNotEmpty ? manifest.videoOnly.withHighestBitrate().url.toString() : '';
+        if (audioVideo.isNotEmpty) {
+          _streamCache[videoId] = audioVideo;
+          return audioVideo;
+        }
+      } catch (_) {}
+    }
     return '';
   }
 
