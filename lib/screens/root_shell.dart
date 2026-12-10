@@ -66,36 +66,26 @@ class _RootShellState extends State<RootShell> {
     super.dispose();
   }
 
-  bool get _hasShortsPage => _lastProfile != ProfileType.movies;
-
-  /// Page order: Home, [Shorts], Search, Library, Settings.
-  List<int> get _navPages => _hasShortsPage ? const [0, 1, 2, 3, 4] : const [0, 2, 3, 4];
-
-  int get _navIndex {
-    final i = _navPages.indexOf(_page);
-    return i < 0 ? 0 : i;
-  }
+  // The nav order is the page order: Home, [Shorts], Search, Library, Settings.
+  // The current profile (not a remembered one) decides whether Shorts exists.
+  ProfileType get _profile => _lastProfile ?? ProfileType.movies;
+  bool get _hasShortsPage => _profile != ProfileType.movies;
+  int get _pageCount => _hasShortsPage ? 5 : 4;
 
   void _goToNav(int i) {
-    final pages = _navPages;
-    if (i < 0 || i >= pages.length) return;
-    _pc.animateToPage(pages[i], duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
+    final target = i.clamp(0, _pageCount - 1).toInt();
+    _pc.animateToPage(target, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
   }
 
-  void _goToSettings() => _goToNav(_navPages.length - 1);
+  void _goToSettings() => _goToNav(_pageCount - 1);
   void _goToShorts() {
-    final i = _navPages.indexOf(1);
-    if (i >= 0) _goToNav(i);
+    if (_hasShortsPage) _goToNav(1);
   }
-  void _goToSearch() {
-    final i = _navPages.indexOf(2);
-    if (i >= 0) _goToNav(i);
-  }
+  void _goToSearch() => _goToNav(_hasShortsPage ? 2 : 1);
 
   void _stepNav(int delta) {
-    final n = _navPages.length;
-    if (n == 0) return;
-    _goToNav(((_navIndex + delta) % n + n) % n);
+    final n = _pageCount;
+    _goToNav(((_page + delta) % n + n) % n);
   }
 
   List<ExpressiveNavItem> _navItems(bool hasShorts) => [
@@ -131,6 +121,7 @@ class _RootShellState extends State<RootShell> {
       },
     );
     final navItems = _navItems(hasShorts);
+    final safeIndex = _page.clamp(0, navItems.length - 1).toInt();
     final railDestinations = [
       for (final item in navItems)
         NavigationRailDestination(
@@ -172,7 +163,7 @@ class _RootShellState extends State<RootShell> {
             body: wide
                 ? Row(children: [
                     NavigationRail(
-                      selectedIndex: _navIndex,
+                      selectedIndex: safeIndex,
                       onDestinationSelected: _goToNav,
                       labelType: NavigationRailLabelType.all,
                       leading: Padding(
@@ -189,12 +180,22 @@ class _RootShellState extends State<RootShell> {
                       ]),
                     ),
                   ])
-                : pager,
-            bottomNavigationBar: wide
-                ? null
-                : Column(mainAxisSize: MainAxisSize.min, children: [
-                    miniPlayer,
-                    ExpressiveNavBar(items: navItems, index: _navIndex, onSelect: _goToNav),
+                : Stack(children: [
+                    Positioned.fill(child: pager),
+                    // Floating capsule over the content, with a fading scrim
+                    // instead of a solid strip.
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: Stack(children: [
+                        const Positioned.fill(child: BottomBarScrim()),
+                        Column(mainAxisSize: MainAxisSize.min, children: [
+                          miniPlayer,
+                          ExpressiveNavBar(items: navItems, index: safeIndex, onSelect: _goToNav),
+                        ]),
+                      ]),
+                    ),
                   ]),
           ),
         ),

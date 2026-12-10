@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../app_state.dart';
 import '../models.dart';
 import '../player_session.dart';
@@ -139,6 +142,15 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Loads YouTube progressively: the hero appears after the first search,
   /// then each shelf is appended as soon as its query returns.
   Future<void> _loadYoutube(AppState app, int generation) async {
+    // Show the last successful feed immediately, then refresh it.
+    final cached = await _readYoutubeCache();
+    if (cached != null && mounted && generation == _loadGeneration) {
+      setState(() {
+        hero = cached.$1;
+        rows = cached.$2;
+        loading = false;
+      });
+    }
     final signedIn = YoutubeAccount.available;
     var trending = <MediaItem>[];
     var subscriptions = <MediaItem>[];
@@ -218,7 +230,58 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!mounted || generation != _loadGeneration) return;
     final ranked = await _rankRows('youtube', rows);
-    if (mounted && generation == _loadGeneration) setState(() => rows = ranked);
+    if (mounted && generation == _loadGeneration) {
+      setState(() => rows = ranked);
+      _saveYoutubeCache(hero, ranked);
+    }
+  }
+
+  Map<String, dynamic> _mediaJson(MediaItem m) => {
+        'id': m.id, 'title': m.title, 'poster': m.poster, 'type': m.type,
+        'subtitle': m.subtitle, 'channel': m.channelName, 'channelId': m.channelId,
+        'views': m.views, 'uploaded': m.uploaded, 'duration': m.duration,
+      };
+
+  MediaItem _mediaFromJson(Map<String, dynamic> j) => MediaItem(
+        id: j['id'] as String? ?? '',
+        title: j['title'] as String? ?? '',
+        poster: j['poster'] as String? ?? '',
+        type: j['type'] as String? ?? 'youtube',
+        subtitle: j['subtitle'] as String? ?? '',
+        channelName: j['channel'] as String? ?? '',
+        channelId: j['channelId'] as String? ?? '',
+        views: j['views'] as String? ?? '',
+        uploaded: j['uploaded'] as String? ?? '',
+        duration: j['duration'] as String? ?? '',
+      );
+
+  Future<(List<MediaItem>, List<_RowData>)?> _readYoutubeCache() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getString('yt_home_cache');
+      if (raw == null || raw.isEmpty) return null;
+      final data = jsonDecode(raw) as Map<String, dynamic>;
+      final hero = (data['hero'] as List? ?? const []).map((e) => _mediaFromJson(e as Map<String, dynamic>)).toList();
+      final rows = (data['rows'] as List? ?? const []).map((e) {
+        final m = e as Map<String, dynamic>;
+        return _RowData(m['title'] as String? ?? '', (m['items'] as List? ?? const []).map((x) => _mediaFromJson(x as Map<String, dynamic>)).toList());
+      }).toList();
+      if (hero.isEmpty && rows.isEmpty) return null;
+      return (hero, rows);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _saveYoutubeCache(List<MediaItem> heroItems, List<_RowData> rowItems) async {
+    if (heroItems.isEmpty && rowItems.isEmpty) return;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString('yt_home_cache', jsonEncode({
+        'hero': heroItems.map(_mediaJson).toList(),
+        'rows': [for (final r in rowItems.take(8)) {'title': r.title, 'items': r.items.take(20).map(_mediaJson).toList()}],
+      }));
+    } catch (_) {}
   }
 
   /// Personalises rows with the on-device learning feed.

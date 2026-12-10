@@ -63,6 +63,9 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
+                "webViewUserAgent" -> {
+                    result.success(android.webkit.WebSettings.getDefaultUserAgent(this))
+                }
                 "getCookie" -> {
                     val url = call.arguments as? String ?: "https://www.youtube.com"
                     val cookie = android.webkit.CookieManager.getInstance().getCookie(url)

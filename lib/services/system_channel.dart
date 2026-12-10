@@ -21,6 +21,15 @@ class SystemChannel {
     } catch (_) {}
   }
 
+  /// The platform WebView user agent (Google refuses embedded-WebView sign-in).
+  static Future<String?> webViewUserAgent() async {
+    try {
+      return await _channel.invokeMethod<String>('webViewUserAgent');
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// The WebView cookie header for [url] (used to take over a YouTube
   /// sign-in from the in-app browser).
   static Future<String?> getCookie(String url) async {
