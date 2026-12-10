@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:video_player_media_kit/video_player_media_kit.dart';
 import 'app_state.dart';
 import 'player_session.dart';
+import 'services/youtube_auth.dart';
 import 'screens/root_shell.dart';
 import 'theme.dart';
 
@@ -22,11 +23,13 @@ void main() {
   }
   final appState = AppState();
   appState.init();
+  YoutubeAuth.instance.load();
   runApp(
     MultiProvider(
       providers: [
         ChangeNotifierProvider.value(value: appState),
         ChangeNotifierProvider(create: (_) => PlayerSession(appState)),
+        ChangeNotifierProvider.value(value: YoutubeAuth.instance),
       ],
       child: const StreamixApp(),
     ),

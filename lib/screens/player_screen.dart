@@ -9,6 +9,7 @@ import 'package:video_player/video_player.dart';
 import '../models.dart';
 import '../player_session.dart';
 import '../services/castle.dart';
+import '../services/youtube.dart';
 import '../services/system_channel.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
@@ -295,6 +296,65 @@ class _PlayerScreenState extends State<PlayerScreen> {
             },
           ),
         ),
+      ),
+    );
+  }
+
+  Future<void> _openComments() async {
+    final id = session.item?.id ?? '';
+    if (id.isEmpty) return;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => _YoutubeSheet(
+        title: 'Comments',
+        load: () async {
+          final comments = await YoutubeService.comments(id);
+          if (comments.isEmpty) return [const ListTile(title: Text('No comments loaded.'))];
+          return [
+            for (final c in comments)
+              ListTile(
+                leading: CircleAvatar(child: Text(c.author.isEmpty ? '?' : c.author[0].toUpperCase())),
+                title: Text(c.author, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                subtitle: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Text(c.text, style: const TextStyle(fontSize: 12.5)),
+                  const SizedBox(height: 4),
+                  Text('${c.publishedTime}  ?  ${c.likeCount} likes  ?  ${c.replyCount} replies', style: const TextStyle(fontSize: 10.5, color: AppColors.muted)),
+                ]),
+              ),
+          ];
+        },
+      ),
+    );
+  }
+
+  Future<void> _openUpNext() async {
+    final id = session.item?.id ?? '';
+    if (id.isEmpty) return;
+    await showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => _YoutubeSheet(
+        title: 'Up next',
+        load: () async {
+          final related = await YoutubeService.related(id);
+          if (related.isEmpty) return [const ListTile(title: Text('Nothing to recommend.'))];
+          return [
+            for (final m in related.take(30))
+              ListTile(
+                leading: ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: SizedBox(width: 96, height: 54, child: NetImage(m.poster, fallback: Icons.play_circle_outline)),
+                ),
+                title: Text(m.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700)),
+                subtitle: Text(m.channelName, style: const TextStyle(fontSize: 10.5)),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  session.openMedia(m);
+                },
+              ),
+          ];
+        },
       ),
     );
   }
@@ -626,6 +686,18 @@ class _PlayerScreenState extends State<PlayerScreen> {
                           icon: const Icon(Icons.list_rounded, size: 16),
                           label: const Text('Episodes', style: TextStyle(fontSize: 11.5)),
                         ),
+                      if (session.item?.type == 'youtube') ...[
+                        TextButton.icon(
+                          onPressed: _openComments,
+                          icon: const Icon(Icons.chat_bubble_outline_rounded, size: 16),
+                          label: const Text('Comments', style: TextStyle(fontSize: 11.5)),
+                        ),
+                        TextButton.icon(
+                          onPressed: _openUpNext,
+                          icon: const Icon(Icons.playlist_play_rounded, size: 16),
+                          label: const Text('Up next', style: TextStyle(fontSize: 11.5)),
+                        ),
+                      ],
                       IconButton(
                         visualDensity: VisualDensity.compact,
                         icon: Icon(_fitMode.icon, size: 19),
@@ -1033,4 +1105,53 @@ enum _FitMode {
       };
 
   _FitMode get next => _FitMode.values[(index + 1) % _FitMode.values.length];
+}
+
+
+/// A bottom sheet that loads its content on open.
+class _YoutubeSheet extends StatefulWidget {
+  final String title;
+  final Future<List<Widget>> Function() load;
+  const _YoutubeSheet({required this.title, required this.load});
+
+  @override
+  State<_YoutubeSheet> createState() => _YoutubeSheetState();
+}
+
+class _YoutubeSheetState extends State<_YoutubeSheet> {
+  late final Future<List<Widget>> _future = widget.load();
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: SizedBox(
+        height: MediaQuery.of(context).size.height * .7,
+        child: Column(children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+            child: Row(children: [
+              Text(widget.title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+              const Spacer(),
+              IconButton(icon: const Icon(Icons.close_rounded), onPressed: () => Navigator.pop(context)),
+            ]),
+          ),
+          Expanded(
+            child: FutureBuilder<List<Widget>>(
+              future: _future,
+              builder: (context, snap) {
+                if (snap.connectionState != ConnectionState.done) {
+                  return const Center(child: CircularProgressIndicator());
+                }
+                if (snap.hasError) {
+                  return Center(child: Text('Could not load. ${snap.error}', textAlign: TextAlign.center));
+                }
+                final children = snap.data ?? const <Widget>[];
+                return ListView(children: children);
+              },
+            ),
+          ),
+        ]),
+      ),
+    );
+  }
 }

@@ -8,7 +8,20 @@ import 'http.dart';
 
 /// YouTube via direct extraction (youtube_explode_dart).
 class YoutubeService {
-  static final YoutubeExplode _yt = YoutubeExplode();
+  static YoutubeExplode _yt = YoutubeExplode();
+
+  /// Uses the signed-in session's cookies for every YouTube request.
+  /// Passing null returns to the anonymous client.
+  static void configureAuth(String? cookie) {
+    final c = (cookie ?? '').trim();
+    _yt = c.isEmpty ? YoutubeExplode() : YoutubeExplode(_SignedInHttpClient(c));
+    _streamCache.clear();
+    _searchCache.clear();
+    _avatarCache.clear();
+    _channelCache.clear();
+    _shortsCache = null;
+    _shortsAt = null;
+  }
   static final Map<String, String> _streamCache = {};
   static final Map<String, String> _avatarCache = {};
   static final Map<String, Channel> _channelCache = {};
@@ -467,4 +480,51 @@ class YoutubeService {
     if (i >= 0 && i + 1 < parts.length) return parts[i + 1];
     return parts.isEmpty ? '' : parts.last;
   }
+  /// Comments on a video (first page).
+  static Future<List<Comment>> comments(String videoId) async {
+    final video = await _yt.videos.get(videoId);
+    final list = await _yt.videos.comments.getComments(video);
+    return list?.toList() ?? const [];
+  }
+
+  /// Related videos as feed items.
+  static Future<List<MediaItem>> related(String videoId) async {
+    final video = await _yt.videos.get(videoId);
+    final list = await _yt.videos.getRelatedVideos(video);
+    if (list == null) return const [];
+    return list.map((v) => MediaItem(
+      id: v.id.value,
+      title: v.title,
+      poster: v.thumbnails.highResUrl,
+      type: 'youtube',
+      subtitle: v.author,
+      channelName: v.author,
+      channelId: v.channelId.value,
+      duration: _durationText(v.duration),
+    )).toList();
+  }
+
+  static String _durationText(Duration? d) {
+    if (d == null || d == Duration.zero) return '';
+    final h = d.inHours;
+    final m = d.inMinutes.remainder(60);
+    final s = d.inSeconds.remainder(60);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '$m:${two(s)}';
+  }
+
+}
+
+
+/// Adds the signed-in account's cookies to the library's default headers.
+class _SignedInHttpClient extends YoutubeHttpClient {
+  final String cookie;
+  _SignedInHttpClient(this.cookie);
+
+  @override
+  Map<String, String> get headers => {
+        ...super.headers,
+        'cookie': cookie,
+        'x-goog-authuser': '0',
+      };
 }

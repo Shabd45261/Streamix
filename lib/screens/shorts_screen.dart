@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,6 +10,7 @@ import '../models.dart';
 import '../services/feed_engine.dart';
 import '../services/fikfap.dart';
 import '../services/redgifs.dart';
+import '../services/shorts_bank.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
@@ -60,6 +62,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
     super.initState();
     _pc = PageController(initialPage: widget.initialIndex);
     HardwareKeyboard.instance.addHandler(_handleKey);
+    ShortsBank.init();
     _load();
   }
 
@@ -288,11 +291,14 @@ class _ShortsScreenState extends State<ShortsScreen> {
       if (ctx == 'adult') 'Referer': 'https://fikfap.com/',
       if (ctx == 'adult') 'Origin': 'https://fikfap.com',
     };
-    final c = VideoPlayerController.networkUrl(
-      Uri.parse(url),
-      httpHeaders: headers,
-      videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
-    );
+    final local = ShortsBank.fileFor(item.id);
+    final c = local != null
+        ? VideoPlayerController.file(File(local), videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true))
+        : VideoPlayerController.networkUrl(
+            Uri.parse(url),
+            httpHeaders: headers,
+            videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+          );
     try {
       await c.initialize();
       await c.setLooping(true);
@@ -309,6 +315,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
       _ensure(index + 1);
       if (index > 0) _ensure(index - 1);
       _prefetch(index);
+      _bankAhead(index);
     } catch (_) {
       _initializing.remove(index);
       if (mounted) setState(() => _failed.add(index));
@@ -326,6 +333,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
 
   void _onPage(int i) {
     _recordWatch(current);
+    if (current != i && current >= 0 && current < items.length) ShortsBank.forget(items[current].id);
     _pageStart = DateTime.now();
     _controllers[current]?.pause();
     setState(() {
@@ -339,7 +347,28 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _ensure(i + 3);
     if (i > 0) _ensure(i - 1);
     _prefetch(i);
+    _bankAhead(i);
     _loadAvatar(i);
+  }
+
+  /// Banks the next unseen shorts on disk (Su-Tube's ShortsBank idea), so
+  /// they start instantly even after the app was closed and reopened.
+  void _bankAhead(int index) {
+    for (var k = index + 1; k < index + 1 + ShortsBank.size && k < items.length; k++) {
+      final item = items[k];
+      if (ShortsBank.has(item.id)) continue;
+      final headers = ctx == 'adult'
+          ? const {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
+          : const {'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36'};
+      if (item.streamUrl.isNotEmpty) {
+        ShortsBank.ensure(item, item.streamUrl, headers: headers);
+        continue;
+      }
+      if (ctx != 'youtube') continue;
+      YoutubeService.streamUrl(item.id).then((url) {
+        if (url.isNotEmpty) ShortsBank.ensure(item, url, headers: headers);
+      });
+    }
   }
 
   /// Channel avatars for the YouTube feed are resolved lazily, one channel

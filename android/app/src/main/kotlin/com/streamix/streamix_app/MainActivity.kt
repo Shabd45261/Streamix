@@ -63,6 +63,16 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
+                "getCookie" -> {
+                    val url = call.arguments as? String ?: "https://www.youtube.com"
+                    val cookie = android.webkit.CookieManager.getInstance().getCookie(url)
+                    result.success(cookie)
+                }
+                "clearCookies" -> {
+                    android.webkit.CookieManager.getInstance().removeAllCookies(null)
+                    android.webkit.CookieManager.getInstance().flush()
+                    result.success(true)
+                }
                 else -> result.notImplemented()
             }
         }

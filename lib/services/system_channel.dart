@@ -21,6 +21,22 @@ class SystemChannel {
     } catch (_) {}
   }
 
+  /// The WebView cookie header for [url] (used to take over a YouTube
+  /// sign-in from the in-app browser).
+  static Future<String?> getCookie(String url) async {
+    try {
+      return await _channel.invokeMethod<String>('getCookie', url);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> clearCookies() async {
+    try {
+      await _channel.invokeMethod('clearCookies');
+    } catch (_) {}
+  }
+
   static Future<bool> enterPip() async {
     try {
       return await _channel.invokeMethod<bool>('enterPip') ?? false;

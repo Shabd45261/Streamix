@@ -9,6 +9,8 @@ import '../services/fikfap.dart';
 import '../services/pornhat.dart';
 import '../services/redgifs.dart';
 import '../services/youtube.dart';
+import '../services/youtube_account.dart';
+import '../services/youtube_auth.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/media_actions.dart';
@@ -17,6 +19,7 @@ import '../widgets/stream_picker.dart';
 import 'channel_screen.dart';
 import 'detail_screen.dart';
 import 'player_screen.dart';
+import 'youtube_signin_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final VoidCallback onOpenSettings;
@@ -136,7 +139,20 @@ class _HomeScreenState extends State<HomeScreen> {
   /// Loads YouTube progressively: the hero appears after the first search,
   /// then each shelf is appended as soon as its query returns.
   Future<void> _loadYoutube(AppState app, int generation) async {
-    final trending = await YoutubeService.trending();
+    final signedIn = YoutubeAccount.available;
+    var trending = <MediaItem>[];
+    var subscriptions = <MediaItem>[];
+    if (signedIn) {
+      try {
+        final results = await Future.wait([
+          YoutubeAccount.home().timeout(const Duration(seconds: 20)),
+          YoutubeAccount.subscriptions().timeout(const Duration(seconds: 20)),
+        ]);
+        trending = results[0];
+        subscriptions = results[1];
+      } catch (_) {}
+    }
+    if (trending.isEmpty) trending = await YoutubeService.trending();
     if (!mounted || generation != _loadGeneration) return;
     final seen = <String>{};
     final heroItems = trending.take(8).toList();
@@ -148,6 +164,10 @@ class _HomeScreenState extends State<HomeScreen> {
       loading = false;
     });
 
+    if (subscriptions.isNotEmpty) {
+      setState(() => rows = [_RowData('Subscriptions', subscriptions)]);
+    }
+
     // Load in small batches to avoid freezing low-end/TV devices.
     final categories = <MapEntry<String, String>>[
       const MapEntry('Music', 'music videos'),
@@ -157,7 +177,7 @@ class _HomeScreenState extends State<HomeScreen> {
       const MapEntry('News', 'news today'),
       const MapEntry('Sports', 'sports highlights'),
     ];
-    for (var i = 0; i < categories.length; i += 2) {
+    for (var i = 0; signedIn ? false : i < categories.length; i += 2) {
       if (!mounted || generation != _loadGeneration) return;
       final batch = categories.skip(i).take(2).toList();
       final results = await Future.wait(batch.map((entry) async {
@@ -182,6 +202,12 @@ class _HomeScreenState extends State<HomeScreen> {
         setState(() => rows = [...rows, ...next]);
       }
       await Future<void>.delayed(const Duration(milliseconds: 120));
+    }
+
+    if (signedIn && trending.isNotEmpty) {
+      if (!mounted || generation != _loadGeneration) return;
+      final rest = trending.where((m) => !seen.contains(m.id)).toList();
+      setState(() => rows = [...rows, ..._chunk(rest, 12, ['Recommended', 'More for you', 'Because you watched'])]);
     }
 
     try {
@@ -245,6 +271,45 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _youtubeAccountButton() {
+    final auth = context.watch<YoutubeAuth>();
+    return IconButton(
+      tooltip: auth.signedIn ? 'YouTube account' : 'Sign in to YouTube',
+      icon: Icon(auth.signedIn ? Icons.account_circle_rounded : Icons.account_circle_outlined),
+      onPressed: () async {
+        if (!auth.signedIn) {
+          await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const YoutubeSignInScreen()));
+        } else {
+          await showModalBottomSheet<void>(
+            context: context,
+            builder: (sheetContext) => SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.account_circle_rounded, size: 56),
+                  const SizedBox(height: 8),
+                  const Text('Signed in to YouTube', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                  const SizedBox(height: 4),
+                  const Text('Recommendations, subscriptions and history use your account.', textAlign: TextAlign.center, style: TextStyle(color: AppColors.muted, fontSize: 12.5)),
+                  const SizedBox(height: 16),
+                  FilledButton.tonalIcon(
+                    onPressed: () async {
+                      Navigator.of(sheetContext).pop();
+                      await auth.signOut();
+                    },
+                    icon: const Icon(Icons.logout_rounded),
+                    label: const Text('Sign out'),
+                  ),
+                ]),
+              ),
+            ),
+          );
+        }
+        if (mounted) _load();
+      },
+    );
+  }
+
   Widget _header(ProfileType profile) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
@@ -273,6 +338,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ]),
         ]),
         const Spacer(),
+        if (profile == ProfileType.youtube) _youtubeAccountButton(),
         IconButton(tooltip: 'Shorts', icon: const Icon(Icons.slideshow_rounded), onPressed: widget.onOpenShorts),
         IconButton(icon: const Icon(Icons.search_rounded), onPressed: widget.onOpenSearch),
       ]),

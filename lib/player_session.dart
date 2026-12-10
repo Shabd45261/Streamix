@@ -7,6 +7,7 @@ import 'package:video_player/video_player.dart';
 import 'app_state.dart';
 import 'models.dart';
 import 'services/feed_engine.dart';
+import 'services/youtube.dart';
 
 class SubtitleCue {
   final Duration start;
@@ -176,6 +177,22 @@ class PlayerSession extends ChangeNotifier {
     switchingSource = false;
     loading = false;
     notifyListeners();
+  }
+
+  /// Opens a feed item from inside the player (the "Up next" list).
+  Future<bool> openMedia(MediaItem media) async {
+    var url = media.streamUrl;
+    var qualities = const <StreamOption>[];
+    if (url.isEmpty && media.id.isNotEmpty) {
+      qualities = await YoutubeService.streamOptions(media.id);
+      if (qualities.isNotEmpty) url = qualities.first.url;
+    }
+    if (url.isEmpty) return false;
+    final headers = url.contains('fikfap') || media.type == 'adult'
+        ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
+        : <String, String>{};
+    await open(media, url, headers: headers, qualities: qualities);
+    return true;
   }
 
   int _nextCandidate(int from, Set<int> tried) {
