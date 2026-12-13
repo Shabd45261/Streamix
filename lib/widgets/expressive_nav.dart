@@ -1,5 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+
+import '../../design/haptics.dart';
+import '../../design/motion.dart';
+import '../../design/tokens.dart';
+import '../../design/ui_settings.dart';
+import '../../profiles/profile_spec.dart';
+import 'primitives/spring_tap.dart';
 
 /// Bottom space screens should leave for the floating bar (bar + margins).
 const double kBottomNavSpace = 96;
@@ -9,6 +15,60 @@ class ExpressiveNavItem {
   final IconData selectedIcon;
   final String label;
   const ExpressiveNavItem({required this.icon, required this.selectedIcon, required this.label});
+}
+
+/// Dock items for a profile, in the spec's tab order — the shell never
+/// hard-codes a tab list, and the rail reuses the same items.
+List<ExpressiveNavItem> navItemsForSpec(ProfileSpec spec) => [
+      for (final destination in spec.tabs)
+        switch (destination) {
+          NavDestination.home => const ExpressiveNavItem(icon: Icons.home_outlined, selectedIcon: Icons.home_rounded, label: 'Home'),
+          NavDestination.shorts => const ExpressiveNavItem(icon: Icons.slow_motion_video_outlined, selectedIcon: Icons.slow_motion_video_rounded, label: 'Shorts'),
+          NavDestination.search => const ExpressiveNavItem(icon: Icons.search_rounded, selectedIcon: Icons.search_rounded, label: 'Search'),
+          NavDestination.library => const ExpressiveNavItem(icon: Icons.video_library_outlined, selectedIcon: Icons.video_library_rounded, label: 'Library'),
+          NavDestination.settings => const ExpressiveNavItem(icon: Icons.settings_outlined, selectedIcon: Icons.settings_rounded, label: 'Settings'),
+        },
+    ];
+
+/// Scroll offset past which downward scrolling hides the dock:
+/// dock height + bottom inset + 32dp.
+double dockHideThreshold(double viewPaddingBottom) =>
+    Sizes.dockHeight + viewPaddingBottom + Space.xxxl;
+
+/// Hide-on-scroll logic for the floating dock: pure state, fed one offset at
+/// a time by the shell, so the threshold behaviour is unit-testable without
+/// widgets. The dock hides once the user scrolls down past [threshold]
+/// (dock height + inset + 32dp) and returns on any upward scroll.
+class DockHideTracker {
+  DockHideTracker({required this.threshold});
+
+  /// Offset past which downward scrolling hides the dock.
+  double threshold;
+
+  bool visible = true;
+  double _lastOffset = 0;
+
+  /// Forget the scroll history (tab or profile switch): dock shows again.
+  void reset() {
+    visible = true;
+    _lastOffset = 0;
+  }
+
+  /// Feed the current vertical scroll [offset]. Returns true when [visible]
+  /// changed and the shell should rebuild.
+  bool onScroll(double offset) {
+    final delta = offset - _lastOffset;
+    _lastOffset = offset;
+    if (delta > 0 && visible && offset > threshold) {
+      visible = false;
+      return true;
+    }
+    if (delta < 0 && !visible) {
+      visible = true;
+      return true;
+    }
+    return false;
+  }
 }
 
 /// Floating capsule navigation bar in the Material 3 Expressive style of the
@@ -21,7 +81,10 @@ class ExpressiveNavBar extends StatelessWidget {
   final int index;
   final ValueChanged<int> onSelect;
 
-  const ExpressiveNavBar({super.key, required this.items, required this.index, required this.onSelect});
+  /// Pill (default), labeled, icons-only or the classic full-width bar.
+  final DockStyle style;
+
+  const ExpressiveNavBar({super.key, required this.items, required this.index, required this.onSelect, this.style = DockStyle.pill});
 
   @override
   Widget build(BuildContext context) {
@@ -29,6 +92,9 @@ class ExpressiveNavBar extends StatelessWidget {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final safeBottom = MediaQuery.viewPaddingOf(context).bottom;
     final safeIndex = items.isEmpty ? 0 : index.clamp(0, items.length - 1).toInt();
+    final classic = style == DockStyle.classic;
+    final iconsOnly = style == DockStyle.iconsOnly;
+    final labeled = style == DockStyle.labeled;
     return SafeArea(
       top: false,
       minimum: EdgeInsets.only(bottom: safeBottom > 0 ? 12 : 16),
@@ -47,9 +113,9 @@ class ExpressiveNavBar extends StatelessWidget {
               duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 280),
               curve: Curves.easeOutBack,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 360),
+                constraints: BoxConstraints(maxWidth: classic ? double.infinity : 360),
                 child: Container(
-                  height: 60,
+                  height: classic ? 72 : 60,
                   padding: const EdgeInsets.all(5),
                   decoration: BoxDecoration(
                     // Flat tonal capsule: no outline, no shadow.
@@ -57,24 +123,45 @@ class ExpressiveNavBar extends StatelessWidget {
                     shape: BoxShape.rectangle,
                     borderRadius: BorderRadius.circular(999),
                   ),
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        for (var i = 0; i < items.length; i++)
-                          _NavItem(
-                            item: items[i],
-                            selected: i == safeIndex,
-                            onTap: () {
-                              if (i == safeIndex) return;
-                              HapticFeedback.selectionClick();
-                              onSelect(i);
-                            },
+                  child: classic
+                      ? Row(
+                          children: [
+                            for (var i = 0; i < items.length; i++)
+                              Expanded(
+                                child: _NavItem(
+                                  item: items[i],
+                                  selected: i == safeIndex,
+                                  showLabel: true,
+                                  stacked: true,
+                                  onTap: () {
+                                    if (i == safeIndex) return;
+                                    Haptics.selection();
+                                    onSelect(i);
+                                  },
+                                ),
+                              ),
+                          ],
+                        )
+                      : FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (var i = 0; i < items.length; i++)
+                                _NavItem(
+                                  item: items[i],
+                                  selected: i == safeIndex,
+                                  showLabel: !iconsOnly && (labeled || i == safeIndex),
+                                  stacked: false,
+                                  onTap: () {
+                                    if (i == safeIndex) return;
+                                    Haptics.selection();
+                                    onSelect(i);
+                                  },
+                                ),
+                            ],
                           ),
-                      ],
-                    ),
-                  ),
+                        ),
                 ),
               ),
             ),
@@ -85,121 +172,87 @@ class ExpressiveNavBar extends StatelessWidget {
   }
 }
 
-class _NavItem extends StatefulWidget {
+class _NavItem extends StatelessWidget {
   final ExpressiveNavItem item;
   final bool selected;
+  final bool showLabel;
+  final bool stacked;
   final VoidCallback onTap;
-  const _NavItem({required this.item, required this.selected, required this.onTap});
-
-  @override
-  State<_NavItem> createState() => _NavItemState();
-}
-
-class _NavItemState extends State<_NavItem> {
-  bool _pressed = false;
-  bool _focused = false;
+  const _NavItem({required this.item, required this.selected, required this.showLabel, required this.stacked, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    final selected = widget.selected;
-    final duration = reduceMotion ? Duration.zero : const Duration(milliseconds: 220);
-    return Semantics(
-      label: widget.item.label,
+    final calm = MotionScope.calmOf(context);
+    final token = MotionTokens.spatialDefault;
+    final icon = Icon(
+      selected ? item.selectedIcon : item.icon,
+      size: stacked ? Sizes.icon : Sizes.icon,
+      color: selected ? scheme.onPrimaryContainer : scheme.onSurfaceVariant,
+    );
+    final label = showLabel
+        ? Text(
+            item.label,
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.fade,
+            style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: selected ? scheme.onPrimaryContainer : scheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                  fontSize: stacked ? 11 : null,
+                ),
+          )
+        : const SizedBox(width: 0, height: 0);
+    // One tap surface (SpringTap) gives the 0.94 press, the focus ring and
+    // the keyboard/D-pad activation; the inline label grows out of an
+    // AnimatedSize instead of a nested AnimatedSwitcher, so the pill morphs
+    // without the label drifting off-centre.
+    return SpringTap(
+      onTap: onTap,
       selected: selected,
-      button: true,
-      container: true,
-      excludeSemantics: true,
-      child: FocusableActionDetector(
-        shortcuts: const {
-          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.select): ActivateIntent(),
-          SingleActivator(LogicalKeyboardKey.gameButtonA): ActivateIntent(),
-        },
-        actions: {
-          ActivateIntent: CallbackAction<ActivateIntent>(onInvoke: (_) {
-            widget.onTap();
-            return null;
-          }),
-        },
-        onShowFocusHighlight: (v) => setState(() => _focused = v),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (_) => setState(() => _pressed = true),
-          onTapUp: (_) => setState(() => _pressed = false),
-          onTapCancel: () => setState(() => _pressed = false),
-          onTap: widget.onTap,
-          child: AnimatedScale(
-            scale: _pressed ? .9 : 1,
-            duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 120),
-            curve: Curves.easeOut,
-            child: AnimatedSize(
-              duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 260),
-              curve: Curves.easeOutBack,
-              alignment: Alignment.center,
-              child: Container(
-                height: 48,
-                margin: const EdgeInsets.symmetric(horizontal: 2),
-                padding: EdgeInsets.symmetric(horizontal: selected ? 16 : 12),
-                decoration: BoxDecoration(
-                  color: selected ? scheme.primaryContainer : Colors.transparent,
-                  borderRadius: BorderRadius.circular(999),
-                  border: _focused && !selected ? Border.all(color: scheme.primary.withValues(alpha: .8), width: 2) : null,
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    AnimatedSwitcher(
-                      duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 150),
-                      transitionBuilder: (child, anim) => FadeTransition(
-                        opacity: anim,
-                        child: ScaleTransition(scale: Tween(begin: .8, end: 1.0).animate(anim), child: child),
-                      ),
-                      child: Icon(
-                        selected ? widget.item.selectedIcon : widget.item.icon,
-                        key: ValueKey(selected),
-                        size: 24,
-                        color: selected ? scheme.onPrimaryContainer : scheme.onSurfaceVariant,
-                      ),
-                    ),
-                    AnimatedSwitcher(
-                        duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 200),
-                        reverseDuration: reduceMotion ? Duration.zero : const Duration(milliseconds: 90),
-                        switchInCurve: Curves.easeOut,
-                        switchOutCurve: Curves.easeIn,
-                        transitionBuilder: (child, anim) => FadeTransition(
-                          opacity: anim,
-                          child: SizeTransition(sizeFactor: anim, axis: Axis.horizontal, child: child),
-                        ),
-                        child: selected
-                            ? Row(
-                                key: const ValueKey('label'),
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    widget.item.label,
-                                    maxLines: 1,
-                                    softWrap: false,
-                                    overflow: TextOverflow.fade,
-                                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                                          color: scheme.onPrimaryContainer,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                  ),
-                                ],
-                              )
-                            : const SizedBox.shrink(key: ValueKey('no-label')),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ),
+      semanticsLabel: item.label,
+      ringRadius: const BorderRadius.all(Radius.circular(Radii.pill)),
+      child: AnimatedContainer(
+        duration: calm ? Duration.zero : token.duration,
+        curve: token.curve,
+        height: stacked ? 62 : Sizes.dockItem,
+        margin: const EdgeInsets.symmetric(horizontal: 2),
+        padding: stacked
+            ? const EdgeInsets.symmetric(horizontal: 4, vertical: 6)
+            : EdgeInsets.symmetric(horizontal: selected && showLabel ? 16 : 12),
+        decoration: BoxDecoration(
+          color: selected ? (stacked ? scheme.secondaryContainer : scheme.primaryContainer) : Colors.transparent,
+          borderRadius: BorderRadius.circular(Radii.pill),
         ),
+        child: stacked
+            ? Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  icon,
+                  if (showLabel) ...[
+                    const SizedBox(height: 2),
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, child: label)),
+                  ],
+                ],
+              )
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  icon,
+                  AnimatedSize(
+                    duration: calm ? Duration.zero : token.duration,
+                    curve: token.curve,
+                    alignment: Alignment.centerLeft,
+                    child: showLabel
+                        ? Padding(
+                            padding: const EdgeInsets.only(left: 8),
+                            child: label,
+                          )
+                        : const SizedBox(width: 0, height: 0),
+                  ),
+                ],
+              ),
       ),
     );
   }

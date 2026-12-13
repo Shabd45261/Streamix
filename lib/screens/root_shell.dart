@@ -1,19 +1,27 @@
-import 'dart:async';
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
+import '../design/motion.dart';
+import '../design/tokens.dart';
+import '../design/ui_settings.dart';
+import '../design/window_class.dart';
+import '../desktop/desktop_window.dart';
 import '../player_session.dart';
+import '../profiles/profile_scope.dart';
 import '../services/fikfap.dart';
 import '../services/system_privacy.dart';
 import '../services/youtube.dart';
 import '../services/update_service.dart';
-import '../widgets/ad_overlay.dart';
+import '../widgets/app_header.dart';
 import '../widgets/desktop_input.dart';
 import '../widgets/expressive_nav.dart';
 import '../widgets/privacy_lock.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/primitives/theme_reveal.dart';
+import '../widgets/title_bar.dart';
 import 'home_screen.dart';
 import 'library_screen.dart';
 import 'player_screen.dart';
@@ -21,6 +29,17 @@ import 'search_screen.dart';
 import 'settings_screen.dart';
 import 'shorts_screen.dart';
 
+/// Global shell: one header, one dock, the pager.
+///
+/// Phase 3 behaviour:
+///  * tabs come from [ProfileSpec.tabs] — no `profile == X` branches in the
+///    tab list, and switching is instant ([IndexedStack] keeps each visited
+///    screen's state alive);
+///  * the header sits above the pager with the status-bar inset baked in and
+///    disappears on the immersive Shorts tab;
+///  * the dock hides after scrolling past dock height + inset + 32dp;
+///  * a profile switch captures the outgoing frame and reveals the new one
+///    with a circle growing from the avatar ([ThemeReveal]).
 class RootShell extends StatefulWidget {
   const RootShell({super.key});
   @override
@@ -28,9 +47,24 @@ class RootShell extends StatefulWidget {
 }
 
 class _RootShellState extends State<RootShell> {
-  late final PageController _pc = PageController();
+  /// The whole body (header + pager + dock) so a profile switch can snapshot
+  /// it; also gives the reveal its coordinate space.
+  final _contentKey = GlobalKey();
+
+  /// The avatar inside the header — the circle's origin.
+  final _avatarKey = GlobalKey();
+
   int _page = 0;
   ProfileType? _lastProfile;
+  final _visited = <NavDestination>{NavDestination.home};
+  final _dock = DockHideTracker(threshold: dockHideThreshold(0));
+
+  /// Pixels of the frame from before the current profile switch.
+  ui.Image? _oldFrame;
+  Offset _revealOrigin = Offset.zero;
+
+  ProfileSpec get _spec => ProfileScope.of(context);
+
   @override
   void initState() {
     super.initState();
@@ -43,87 +77,229 @@ class _RootShellState extends State<RootShell> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final profile = context.watch<AppState>().profile;
-    if (_lastProfile != profile) {
-      _lastProfile = profile;
-      _page = 0;
-      SystemPrivacy.setSecure(profile == ProfileType.adult);
-      // Warm the shorts feed so opening the shorts window is instant.
-      if (profile == ProfileType.adult) {
-        FikfapService.feed(amount: 30);
-      } else if (profile == ProfileType.youtube) {
-        YoutubeService.shortsFeed();
-      }
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_pc.hasClients) _pc.jumpToPage(0);
-      });
+    if (_lastProfile == profile) return;
+    final first = _lastProfile == null;
+    _lastProfile = profile;
+    if (!first) _beginReveal();
+    _page = 0;
+    _visited
+      ..clear()
+      ..add(NavDestination.home);
+    _dock.reset();
+    SystemPrivacy.setSecure(profile == ProfileType.adult);
+    // Warm the shorts feed so opening the shorts window is instant.
+    if (profile == ProfileType.adult) {
+      FikfapService.feed(amount: 30);
+    } else if (profile == ProfileType.youtube) {
+      YoutubeService.shortsFeed();
     }
   }
 
   @override
   void dispose() {
     SystemPrivacy.setSecure(false);
-    _pc.dispose();
+    final frame = _oldFrame;
+    if (frame != null) {
+      _oldFrame = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) => frame.dispose());
+    }
     super.dispose();
   }
 
-  // The nav order is the page order: Home, [Shorts], Search, Library, Settings.
-  // The current profile (not a remembered one) decides whether Shorts exists.
-  ProfileType get _profile => _lastProfile ?? ProfileType.movies;
-  bool get _hasShortsPage => _profile != ProfileType.movies;
-  int get _pageCount => _hasShortsPage ? 5 : 4;
+  // ------------------------------------------------------------- reveal
+
+  /// Snapshots the frame that is still on screen (this runs before the new
+  /// tree paints) and remembers where the avatar is, so [ThemeReveal] can
+  /// grow its circle from there. Calm mode and first-frame edge cases simply
+  /// skip the reveal.
+  void _beginReveal() {
+    if (MotionScope.calmOf(context)) return;
+    final snapshot = ThemeReveal.capture(
+      _contentKey,
+      pixelRatio: MediaQuery.devicePixelRatioOf(context),
+    );
+    if (snapshot == null) return;
+    final previous = _oldFrame;
+    _oldFrame = snapshot;
+    if (previous != null) {
+      // The old pixels may still be referenced by the frame in flight; drop
+      // them once this frame has painted.
+      WidgetsBinding.instance.addPostFrameCallback((_) => previous.dispose());
+    }
+    _revealOrigin = _avatarCenter() ?? _contentCenter() ?? Offset.zero;
+  }
+
+  Offset? _avatarCenter() {
+    final avatar = _avatarKey.currentContext?.findRenderObject();
+    final content = _contentKey.currentContext?.findRenderObject();
+    if (avatar is! RenderBox ||
+        content is! RenderBox ||
+        !avatar.attached ||
+        !content.attached)
+      return null;
+    final topLeft = avatar.localToGlobal(Offset.zero, ancestor: content);
+    return topLeft + avatar.size.center(Offset.zero);
+  }
+
+  Offset? _contentCenter() {
+    final content = _contentKey.currentContext?.findRenderObject();
+    if (content is! RenderBox || !content.attached) return null;
+    return content.size.center(Offset.zero);
+  }
+
+  void _endReveal() {
+    final frame = _oldFrame;
+    if (frame == null) return;
+    _oldFrame = null;
+    if (mounted) setState(() {});
+    // Free the pixels one frame later, once no RawImage can reference them.
+    WidgetsBinding.instance.addPostFrameCallback((_) => frame.dispose());
+  }
+
+  // ------------------------------------------------------------- navigation
 
   void _goToNav(int i) {
-    final target = i.clamp(0, _pageCount - 1).toInt();
-    _pc.animateToPage(target, duration: const Duration(milliseconds: 280), curve: Curves.easeOutCubic);
+    final spec = _spec;
+    final target = i.clamp(0, spec.tabs.length - 1).toInt();
+    if (target == _page) return;
+    setState(() {
+      _page = target;
+      _visited.add(spec.tabs[target]);
+      _dock.reset();
+    });
   }
 
-  void _goToSettings() => _goToNav(_pageCount - 1);
+  void _goToSearch() => _goToNav(_spec.indexOf(NavDestination.search));
+
   void _goToShorts() {
-    if (_hasShortsPage) _goToNav(1);
+    final index = _spec.indexOf(NavDestination.shorts);
+    if (index >= 0) {
+      _goToNav(index);
+      return;
+    }
+    // Profiles without a Shorts tab (Adult) still have shorts content, so
+    // open the player directly instead of silently doing nothing.
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) =>
+            ShortsScreen(contextType: _spec.shortsContext ?? 'youtube'),
+      ),
+    );
   }
-  void _goToSearch() => _goToNav(_hasShortsPage ? 2 : 1);
 
   void _stepNav(int delta) {
-    final n = _pageCount;
+    final n = _spec.tabs.length;
     _goToNav(((_page + delta) % n + n) % n);
   }
 
-  List<ExpressiveNavItem> _navItems(bool hasShorts) => [
-        const ExpressiveNavItem(icon: Icons.home_outlined, selectedIcon: Icons.home_rounded, label: 'Home'),
-        if (hasShorts) const ExpressiveNavItem(icon: Icons.slow_motion_video_outlined, selectedIcon: Icons.slow_motion_video_rounded, label: 'Shorts'),
-        const ExpressiveNavItem(icon: Icons.search_rounded, selectedIcon: Icons.search_rounded, label: 'Search'),
-        const ExpressiveNavItem(icon: Icons.video_library_outlined, selectedIcon: Icons.video_library_rounded, label: 'Library'),
-        const ExpressiveNavItem(icon: Icons.settings_outlined, selectedIcon: Icons.settings_rounded, label: 'Settings'),
-      ];
+  void _onHeaderAction(String id) {
+    final spec = _spec;
+    switch (id) {
+      case 'search':
+        _goToNav(spec.indexOf(NavDestination.search));
+      case 'history':
+        _goToNav(spec.indexOf(NavDestination.library));
+    }
+  }
+
+  bool _onScroll(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    if (_dock.onScroll(notification.metrics.pixels) && mounted) setState(() {});
+    return false;
+  }
+
+  Widget _pageFor(NavDestination destination, ProfileSpec spec) =>
+      switch (destination) {
+        NavDestination.home => HomeScreen(
+          key: ValueKey('home-${spec.id.name}'),
+          onOpenShorts: _goToShorts,
+        ),
+        NavDestination.shorts => ShortsScreen(
+          key: ValueKey('shorts-${spec.id.name}'),
+          contextType: spec.shortsContext ?? 'youtube',
+        ),
+        NavDestination.search => SearchScreen(
+          key: ValueKey('search-${spec.id.name}'),
+        ),
+        NavDestination.library => const LibraryScreen(),
+        NavDestination.settings => const SettingsScreen(),
+      };
 
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
+    final ui = context.watch<UiSettings>();
     final profile = app.profile;
-    final hasShorts = profile != ProfileType.movies;
-    final wide = MediaQuery.of(context).size.width >= 900;
-    final pages = <Widget>[
-      HomeScreen(key: ValueKey('home-${profile.name}'), onOpenSettings: _goToSettings, onOpenSearch: _goToSearch, onOpenShorts: _goToShorts),
-      if (hasShorts) ShortsScreen(key: ValueKey('shorts-${profile.name}'), contextType: profile == ProfileType.adult ? 'adult' : 'youtube'),
-      SearchScreen(key: ValueKey('search-${profile.name}')),
-      const LibraryScreen(),
-      const SettingsScreen(),
-    ];
-    final pager = PageView(
-      controller: _pc,
-      onPageChanged: (i) => setState(() => _page = i),
-      children: pages,
+    final spec = ProfileScope.of(context);
+    final calm = MotionScope.calmOf(context);
+    final items = navItemsForSpec(spec);
+    final index = _page.clamp(0, items.length - 1).toInt();
+    final immersive = spec.tabs[index] == NavDestination.shorts;
+    final wide = WindowClass.ofWidth(MediaQuery.sizeOf(context).width).wide;
+    final railExtended =
+        WindowClass.ofWidth(MediaQuery.sizeOf(context).width) ==
+        WindowClass.large;
+    _dock.threshold = dockHideThreshold(
+      MediaQuery.viewPaddingOf(context).bottom,
     );
+
+    final pager = NotificationListener<ScrollNotification>(
+      onNotification: _onScroll,
+      child: MediaQuery.removePadding(
+        context: context,
+        removeTop: true,
+        child: IndexedStack(
+          index: index,
+          children: [
+            // Unvisited tabs stay as placeholders so their initState (and
+            // network work) only runs when first opened.
+            for (final destination in spec.tabs)
+              _visited.contains(destination)
+                  ? _pageFor(destination, spec)
+                  : const SizedBox.shrink(),
+          ],
+        ),
+      ),
+    );
+
+    final header = ValueListenableBuilder<bool>(
+      valueListenable: DesktopWindow.fullScreen,
+      builder: (context, fullScreen, _) => AnimatedSize(
+        duration: calm ? Duration.zero : MotionTokens.spatialDefault.duration,
+        curve: MotionTokens.spatialDefault.curve,
+        alignment: Alignment.topCenter,
+        child: immersive || fullScreen
+            ? const SizedBox.shrink()
+            : AppHeader(avatarKey: _avatarKey, onAction: _onHeaderAction),
+      ),
+    );
+
     final miniPlayer = MiniPlayerBar(
       onExpand: () {
         context.read<PlayerSession>().expand();
-        Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const PlayerScreen()),
+        );
       },
     );
-    final navItems = _navItems(hasShorts);
-    final safeIndex = _page.clamp(0, navItems.length - 1).toInt();
+
+    final dock = AnimatedSize(
+      duration: calm ? Duration.zero : MotionTokens.spatialDefault.duration,
+      curve: MotionTokens.spatialDefault.curve,
+      alignment: Alignment.topCenter,
+      child: _dock.visible
+          ? ExpressiveNavBar(
+              items: items,
+              index: index,
+              onSelect: _goToNav,
+              style: ui.dockStyle,
+            )
+          : const SizedBox.shrink(),
+    );
+
     final railDestinations = [
-      for (final item in navItems)
+      for (final item in items)
         NavigationRailDestination(
           icon: Icon(item.icon),
           selectedIcon: Icon(item.selectedIcon),
@@ -131,10 +307,100 @@ class _RootShellState extends State<RootShell> {
         ),
     ];
 
+    final content = wide
+        ? Row(
+            children: [
+              NavigationRail(
+                selectedIndex: index,
+                onDestinationSelected: _goToNav,
+                extended: railExtended,
+                minExtendedWidth: Sizes.railExtended,
+                labelType: railExtended
+                    ? NavigationRailLabelType.none
+                    : NavigationRailLabelType.all,
+                leading: Padding(
+                  padding: const EdgeInsets.only(top: 12, bottom: 18),
+                  child: railExtended
+                      ? Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'S',
+                              style: TextStyle(
+                                fontSize: 24,
+                                fontWeight: FontWeight.w900,
+                                color: Theme.of(context).colorScheme.primary,
+                              ),
+                            ),
+                            const SizedBox(width: Space.s),
+                            const Text(
+                              'Streamix',
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ],
+                        )
+                      : Text(
+                          'S',
+                          style: TextStyle(
+                            fontSize: 24,
+                            fontWeight: FontWeight.w900,
+                            color: Theme.of(context).colorScheme.primary,
+                          ),
+                        ),
+                ),
+                destinations: railDestinations,
+              ),
+              const VerticalDivider(width: 1, thickness: 1),
+              Expanded(
+                child: Column(
+                  children: [
+                    header,
+                    Expanded(child: pager),
+                    miniPlayer,
+                  ],
+                ),
+              ),
+            ],
+          )
+        : Stack(
+            children: [
+              Positioned.fill(
+                child: Column(
+                  children: [
+                    header,
+                    Expanded(child: pager),
+                  ],
+                ),
+              ),
+              // Floating capsule over the content, with a fading scrim
+              // instead of a solid strip.
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: Stack(
+                  children: [
+                    const Positioned.fill(child: BottomBarScrim()),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [miniPlayer, dock],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          );
+
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
+        // A running ad owns the screen: back must not skip it, navigate the
+        // page behind it, or exit the app.
+        if (context.read<AppState>().showAd) return;
         final nav = Navigator.of(context);
         if (nav.canPop()) {
           nav.maybePop();
@@ -147,77 +413,52 @@ class _RootShellState extends State<RootShell> {
         }
         SystemNavigator.pop();
       },
-      child: Stack(children: [
-        DesktopInput(
-          onNextTab: () => _stepNav(1),
-          onPrevTab: () => _stepNav(-1),
-          onNextProfile: () => app.cycleProfile(1),
-          onPrevProfile: () => app.cycleProfile(-1),
-          onSearch: _goToSearch,
-          onHome: () => _goToNav(0),
-          onTwoFingerTap: () {
-            final player = context.read<PlayerSession>();
-            if (player.hasVideo) player.togglePlay();
-          },
-          child: Scaffold(
-            body: wide
-                ? Row(children: [
-                    NavigationRail(
-                      selectedIndex: safeIndex,
-                      onDestinationSelected: _goToNav,
-                      labelType: NavigationRailLabelType.all,
-                      leading: Padding(
-                        padding: const EdgeInsets.only(top: 12, bottom: 18),
-                        child: Text('S', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: Theme.of(context).colorScheme.primary)),
-                      ),
-                      destinations: railDestinations,
+      child: Column(
+        children: [
+          const DesktopTitleBar(),
+          Expanded(
+            child: Stack(
+              children: [
+                DesktopInput(
+                  onNextTab: () => _stepNav(1),
+                  onPrevTab: () => _stepNav(-1),
+                  onNextProfile: () => app.cycleProfile(1),
+                  onPrevProfile: () => app.cycleProfile(-1),
+                  onSearch: _goToSearch,
+                  onHome: () => _goToNav(0),
+                  onTabIndex: _goToNav,
+                  onTwoFingerTap: () {
+                    final player = context.read<PlayerSession>();
+                    if (player.hasVideo) player.togglePlay();
+                  },
+                  onMediaPlay: () {
+                    final player = context.read<PlayerSession>();
+                    if (player.hasVideo) player.play();
+                  },
+                  onMediaPause: () {
+                    final player = context.read<PlayerSession>();
+                    if (player.hasVideo) player.pause();
+                  },
+                  onMediaPlayPause: () {
+                    final player = context.read<PlayerSession>();
+                    if (player.hasVideo) player.togglePlay();
+                  },
+                  child: Scaffold(
+                    body: ThemeReveal(
+                      snapshot: _oldFrame,
+                      origin: _revealOrigin,
+                      onCompleted: _endReveal,
+                      child: RepaintBoundary(key: _contentKey, child: ExcludeFocus(excluding: app.showAd, child: content)),
                     ),
-                    const VerticalDivider(width: 1, thickness: 1),
-                    Expanded(
-                      child: Column(children: [
-                        Expanded(child: pager),
-                        miniPlayer,
-                      ]),
-                    ),
-                  ])
-                : Stack(children: [
-                    Positioned.fill(child: pager),
-                    // Floating capsule over the content, with a fading scrim
-                    // instead of a solid strip.
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: Stack(children: [
-                        const Positioned.fill(child: BottomBarScrim()),
-                        Column(mainAxisSize: MainAxisSize.min, children: [
-                          miniPlayer,
-                          ExpressiveNavBar(items: navItems, index: safeIndex, onSelect: _goToNav),
-                        ]),
-                      ]),
-                    ),
-                  ]),
+                  ),
+                ),
+                if (profile == ProfileType.adult && !app.adultUnlocked)
+                  const Positioned.fill(child: PrivacyLock()),
+              ],
+            ),
           ),
-        ),
-        if (app.showAd && !(profile == ProfileType.adult && !app.adultUnlocked))
-          AdOverlay(
-            key: ValueKey('ad-${app.adSerial}'),
-            reason: app.adReason,
-            onClose: () {
-              final wasVideo = app.adReason == 'video';
-              app.closeAd();
-              if (wasVideo) {
-                final p = context.read<PlayerSession>();
-                final c = p.controller;
-                if (c != null && c.value.isInitialized && !c.value.isPlaying) {
-                  c.play();
-                }
-              }
-            },
-          ),
-        if (profile == ProfileType.adult && !app.adultUnlocked)
-          const Positioned.fill(child: PrivacyLock()),
-      ]),
+        ],
+      ),
     );
   }
 }

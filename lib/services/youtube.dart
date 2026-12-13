@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../models.dart';
 import 'fuzzy.dart';
@@ -14,8 +15,10 @@ class YoutubeService {
   /// Passing null returns to the anonymous client.
   static void configureAuth(String? cookie) {
     final c = (cookie ?? '').trim();
+    _cookie = c;
     _yt = c.isEmpty ? YoutubeExplode() : YoutubeExplode(_SignedInHttpClient(c));
     _streamCache.clear();
+    _streamCacheAt.clear();
     _searchCache.clear();
     _avatarCache.clear();
     _channelCache.clear();
@@ -23,6 +26,29 @@ class YoutubeService {
     _shortsAt = null;
   }
   static final Map<String, String> _streamCache = {};
+  static final Map<String, DateTime> _streamCacheAt = {};
+
+  /// CDN URLs carry an expiry (about six hours); caching them forever makes
+  /// playback fail with a stale link after a few hours. Refresh well before.
+  static const _streamTtl = Duration(minutes: 45);
+
+  static String? _cachedStream(String videoId) {
+    final url = _streamCache[videoId];
+    final at = _streamCacheAt[videoId];
+    if (url == null || at == null) return null;
+    if (DateTime.now().difference(at) > _streamTtl) {
+      _streamCache.remove(videoId);
+      _streamCacheAt.remove(videoId);
+      return null;
+    }
+    return url;
+  }
+
+  static void _cacheStream(String videoId, String url) {
+    _streamCache[videoId] = url;
+    _streamCacheAt[videoId] = DateTime.now();
+  }
+  static String _cookie = '';
   static final Map<String, String> _avatarCache = {};
   static final Map<String, Channel> _channelCache = {};
   static final Set<String> _badQueries = {};
@@ -254,7 +280,7 @@ class YoutubeService {
     return out.take(10).toList();
   }
 
-  static Future<List<MediaItem>> trending({String region = 'US'}) => search('trending videos');
+  static Future<List<MediaItem>> trending({String region = 'US'}) => search('trending videos', withChannelAvatars: false);
 
   static Future<List<MediaItem>> homeRows(String seed) async {
     final queries = [seed, '$seed music', '$seed gaming', '$seed tech', '$seed comedy'];
@@ -380,10 +406,98 @@ class YoutubeService {
     }
   }
 
-  /// All playable qualities for a video: adaptive HLS first, then the muxed
+  static const _playerUa = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+  /// Reads the watch page's player response for CDN URLs. The HLS master
+  /// playlist is preferred: it references both video and audio renditions,
+  /// which a single progressive URL above 360p no longer contains.
+  static Future<({String hls, List<String> muxed})> _playerSources(String videoId) async {
+    final empty = (hls: '', muxed: <String>[]);
+    if (videoId.isEmpty) return empty;
+    try {
+      final res = await http.get(
+        Uri.parse('https://www.youtube.com/watch?v=$videoId'),
+        headers: {
+          if (_cookie.isNotEmpty) 'cookie': _cookie,
+          'user-agent': _playerUa,
+          'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'accept-language': 'en-US,en;q=0.9',
+        },
+      ).timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) return empty;
+      final player = _jsonAssignment(res.body, 'ytInitialPlayerResponse');
+      if (player is! Map) return empty;
+      final streaming = player['streamingData'];
+      if (streaming is! Map) return empty;
+      final hls = (streaming['hlsManifestUrl'] ?? '').toString();
+      final muxed = <String>[];
+      for (final f in (streaming['formats'] as List? ?? const [])) {
+        if (f is! Map) continue;
+        final url = (f['url'] ?? '').toString();
+        if (url.startsWith('http')) muxed.add(url);
+      }
+      return (hls: hls.startsWith('http') ? hls : '', muxed: muxed);
+    } catch (_) {
+      return empty;
+    }
+  }
+
+  /// Extracts `name = {...}` from a YouTube page, brace-matched so braces
+  /// inside strings do not cut it short.
+  static dynamic _jsonAssignment(String html, String name) {
+    final m = RegExp('$name\\s*=\\s*').firstMatch(html);
+    if (m == null) return null;
+    final start = m.end;
+    var depth = 0;
+    var inStr = false;
+    var esc = false;
+    for (var i = start; i < html.length; i++) {
+      final ch = html[i];
+      if (inStr) {
+        if (esc) {
+          esc = false;
+        } else if (ch == '\\') {
+          esc = true;
+        } else if (ch == '"') {
+          inStr = false;
+        }
+        continue;
+      }
+      if (ch == '"') {
+        inStr = true;
+      } else if (ch == '{') {
+        depth++;
+      } else if (ch == '}') {
+        depth--;
+        if (depth == 0) {
+          try {
+            return jsonDecode(html.substring(start, i + 1));
+          } catch (_) {
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /// All playable qualities for a video: the HLS master first, then the muxed
   /// (video+audio) renditions sorted by resolution.
   static Future<List<StreamOption>> streamOptions(String videoId) async {
     final out = <StreamOption>[];
+    // CDN-only path first: the player response exposes an HLS master playlist
+    // that carries the video and audio renditions together, plus any muxed
+    // MP4s. YouTube no longer serves muxed formats above 360p, so this is what
+    // keeps sound and resolution together without routing media through us.
+    final cdn = await _playerSources(videoId);
+    if (cdn.hls.isNotEmpty || cdn.muxed.isNotEmpty) {
+      if (cdn.hls.isNotEmpty) out.add(StreamOption(url: cdn.hls, label: 'Auto (HLS master)', quality: 10000));
+      for (final url in cdn.muxed.take(3)) {
+        out.add(StreamOption(url: url, label: 'Muxed', quality: 0));
+      }
+      _cacheStream(videoId, out.first.url);
+      return out;
+    }
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
         final yt = attempt == 0 ? _yt : YoutubeExplode();
@@ -399,12 +513,14 @@ class YoutubeService {
           if (url.isEmpty) continue;
           out.add(StreamOption(url: url, label: '$label (muxed)', quality: h));
         }
+        // HLS last: it is a manifest that some players handle worse than the
+        // direct muxed MP4, so it must never be the first thing we try.
         if (manifest.hls.isNotEmpty) {
           final hls = manifest.hls.first.url.toString();
-          if (hls.isNotEmpty) out.insert(0, StreamOption(url: hls, label: 'Auto (HLS)', quality: 10000));
+          if (hls.isNotEmpty) out.add(StreamOption(url: hls, label: 'Auto (HLS)', quality: 0));
         }
         if (out.isNotEmpty) {
-          _streamCache[videoId] = out.first.url;
+          _cacheStream(videoId, out.first.url);
           return out;
         }
       } catch (_) {
@@ -418,8 +534,14 @@ class YoutubeService {
 
   static Future<String> streamUrl(String videoId, {bool forceRefresh = false}) async {
     if (!forceRefresh) {
-      final cached = _streamCache[videoId];
+      final cached = _cachedStream(videoId);
       if (cached != null && cached.isNotEmpty) return cached;
+    }
+    final cdn = await _playerSources(videoId);
+    final direct = cdn.hls.isNotEmpty ? cdn.hls : (cdn.muxed.isNotEmpty ? cdn.muxed.first : '');
+    if (direct.isNotEmpty) {
+      _cacheStream(videoId, direct);
+      return direct;
     }
     for (var attempt = 0; attempt < 2; attempt++) {
       try {
@@ -429,20 +551,20 @@ class YoutubeService {
         if (manifest.muxed.isNotEmpty) {
           final url = manifest.muxed.withHighestBitrate().url.toString();
           if (url.isNotEmpty) {
-            _streamCache[videoId] = url;
+            _cacheStream(videoId, url);
             return url;
           }
         }
         if (manifest.hls.isNotEmpty) {
           final hls = manifest.hls.first.url.toString();
           if (hls.isNotEmpty) {
-            _streamCache[videoId] = hls;
+            _cacheStream(videoId, hls);
             return hls;
           }
         }
         final audioVideo = manifest.audioOnly.isNotEmpty && manifest.videoOnly.isNotEmpty ? manifest.videoOnly.withHighestBitrate().url.toString() : '';
         if (audioVideo.isNotEmpty) {
-          _streamCache[videoId] = audioVideo;
+          _cacheStream(videoId, audioVideo);
           return audioVideo;
         }
       } catch (_) {}
@@ -504,6 +626,59 @@ class YoutubeService {
     )).toList();
   }
 
+  /// Checks whether the stored session still works. A network failure is
+  /// reported as [YoutubeSessionStatus.reachable] false so callers keep the
+  /// session instead of signing the user out over a bad connection.
+  static Future<YoutubeSessionStatus> probeSession() async {
+    final cookie = _cookie.trim();
+    if (cookie.isEmpty) {
+      return const YoutubeSessionStatus(reachable: true, signedIn: false);
+    }
+    try {
+      final res = await http.get(
+        Uri.parse('https://www.youtube.com/'),
+        headers: {
+          'cookie': cookie,
+          'user-agent': _playerUa,
+          'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'accept-language': 'en-US,en;q=0.9',
+        },
+      ).timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) {
+        return const YoutubeSessionStatus(reachable: false, signedIn: true);
+      }
+      final body = res.body;
+      final loggedIn = RegExp(r'"LOGGED_IN"\s*:\s*true').hasMatch(body);
+      final loggedOut = RegExp(r'"LOGGED_IN"\s*:\s*false').hasMatch(body);
+      if (!loggedIn && loggedOut) {
+        return const YoutubeSessionStatus(reachable: true, signedIn: false);
+      }
+      if (!loggedIn) {
+        // A consent or interstitial page is not proof of a dead session.
+        return const YoutubeSessionStatus(reachable: false, signedIn: true);
+      }
+      return YoutubeSessionStatus(reachable: true, signedIn: true, name: _accountName(body));
+    } catch (_) {
+      return const YoutubeSessionStatus(reachable: false, signedIn: true);
+    }
+  }
+
+  static String? _accountName(String html) {
+    for (final pattern in [
+      RegExp(r'"accountName"\s*:\s*"((?:[^"\\]|\\.)*)"'),
+      RegExp(r'"channelTitle"\s*:\s*"((?:[^"\\]|\\.)*)"'),
+    ]) {
+      final raw = pattern.firstMatch(html)?.group(1);
+      if (raw == null || raw.trim().isEmpty) continue;
+      try {
+        return jsonDecode('"$raw"') as String;
+      } catch (_) {
+        return raw;
+      }
+    }
+    return null;
+  }
+
   static String _durationText(Duration? d) {
     if (d == null || d == Duration.zero) return '';
     final h = d.inHours;
@@ -527,4 +702,12 @@ class _SignedInHttpClient extends YoutubeHttpClient {
         'cookie': cookie,
         'x-goog-authuser': '0',
       };
+}
+
+/// Result of validating the signed-in YouTube session.
+class YoutubeSessionStatus {
+  final bool reachable;
+  final bool signedIn;
+  final String? name;
+  const YoutubeSessionStatus({required this.reachable, required this.signedIn, this.name});
 }

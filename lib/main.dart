@@ -5,13 +5,21 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player_media_kit/video_player_media_kit.dart';
 import 'app_state.dart';
+import 'design/motion.dart';
+import 'design/ui_settings.dart';
+import 'desktop/desktop_window.dart';
 import 'player_session.dart';
+import 'profiles/profile_scope.dart';
 import 'services/youtube_auth.dart';
 import 'screens/root_shell.dart';
 import 'theme.dart';
+import 'widgets/ad_host.dart';
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Desktop window policy: hidden native title bar, minimum size and bounds
+  // restored from the previous run. No-op on Android.
+  await DesktopWindow.init();
   // video_player has no Windows implementation of its own; media_kit backs it
   // on desktop while Android keeps the official ExoPlayer plugin.
   if (Platform.isWindows) {
@@ -23,6 +31,9 @@ void main() {
   }
   final appState = AppState();
   appState.init();
+  final uiSettings = UiSettings();
+  uiSettings.init();
+  final profiles = ProfileController(appState);
   YoutubeAuth.instance.load();
   runApp(
     MultiProvider(
@@ -30,6 +41,8 @@ void main() {
         ChangeNotifierProvider.value(value: appState),
         ChangeNotifierProvider(create: (_) => PlayerSession(appState)),
         ChangeNotifierProvider.value(value: YoutubeAuth.instance),
+        ChangeNotifierProvider.value(value: uiSettings),
+        ChangeNotifierProvider.value(value: profiles),
       ],
       child: const StreamixApp(),
     ),
@@ -40,11 +53,32 @@ class StreamixApp extends StatelessWidget {
   const StreamixApp({super.key});
   @override
   Widget build(BuildContext context) {
+    final ui = context.watch<UiSettings>();
+    final accent = context.watch<ProfileController>().spec.accentSeed;
     return MaterialApp(
       title: 'Streamix',
       debugShowCheckedModeBanner: false,
       scrollBehavior: const _DesktopScrollBehavior(),
-      theme: buildTheme(),
+      theme: buildTheme(fontScale: ui.fontScale, fontFamily: ui.fontFamily, variant: ui.themeVariant, accent: accent),
+      // The accent cross-fade between profiles runs on the theme-switch token.
+      themeAnimationDuration: MotionTokens.themeSwitch.duration,
+      builder: (context, child) {
+        final calm = ui.calm(MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+        return MotionScope(
+          calm: calm,
+          child: ProfileScope(
+            controller: context.read<ProfileController>(),
+            child: Stack(
+              children: [
+                child ?? const SizedBox.shrink(),
+                // Above the Navigator, so a pre-roll opened from the player
+                // covers the player instead of playing behind it.
+                const AdHost(),
+              ],
+            ),
+          ),
+        );
+      },
       home: const RootShell(),
     );
   }

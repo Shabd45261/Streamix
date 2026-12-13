@@ -25,6 +25,18 @@ class YoutubeAccount {
   static Future<List<MediaItem>> liked() => _videos('https://www.youtube.com/playlist?list=LL');
   static Future<List<MediaItem>> watchLater() => _videos('https://www.youtube.com/playlist?list=WL');
 
+  /// Up-next suggestions for a watch page, read from the same page as the
+  /// video instead of a separate API call.
+  static Future<List<MediaItem>> related(String videoId) => _videos('https://www.youtube.com/watch?v=$videoId');
+
+  /// A channel tab: `videos`, `shorts`, `playlists`, `streams`, …
+  static Future<List<MediaItem>> channelTab(String channelId, String tab) =>
+      _videos('https://www.youtube.com/channel/$channelId/$tab');
+
+  /// Every video of a playlist, in order.
+  static Future<List<MediaItem>> playlistVideos(String playlistId) =>
+      _videos('https://www.youtube.com/playlist?list=$playlistId');
+
   static Future<List<MediaItem>> _videos(String url) async {
     if (!available) return [];
     try {
@@ -87,6 +99,9 @@ class YoutubeAccount {
     'playlistVideoRenderer',
     'reelItemRenderer',
     'richItemRenderer',
+    'lockupViewModel',
+    'gridPlaylistRenderer',
+    'playlistRenderer',
   ];
 
   static void _walk(dynamic node, List<MediaItem> out, Set<String> seen) {
@@ -113,6 +128,7 @@ class YoutubeAccount {
     if (node is String) return node;
     if (node is Map) {
       if (node['simpleText'] is String) return node['simpleText'] as String;
+      if (node['content'] is String) return node['content'] as String;
       final runs = node['runs'];
       if (runs is List) {
         return runs.map((r) => (r is Map ? r['text'] : '') ?? '').join();
@@ -131,6 +147,21 @@ class YoutubeAccount {
         }
       }
       return null;
+    }
+    if (key == 'lockupViewModel') return _lockup(v);
+    if (key == 'gridPlaylistRenderer' || key == 'playlistRenderer') {
+      final id = (v['playlistId'] ?? '') as String;
+      final title = _text(v['title']);
+      if (id.isEmpty || title.isEmpty) return null;
+      final thumbs = v['thumbnail']?['thumbnails'];
+      final thumb = thumbs is List && thumbs.isNotEmpty ? (thumbs.last['url'] ?? '') as String : '';
+      return MediaItem(
+        id: id,
+        title: title,
+        poster: thumb,
+        type: 'playlist',
+        subtitle: _text(v['videoCountText'] ?? v['shortVideoCountText']),
+      );
     }
     final id = (v['videoId'] ?? v['id'] ?? '') as String;
     if (id.isEmpty) return null;
@@ -155,12 +186,55 @@ class YoutubeAccount {
       id: id,
       title: title,
       poster: thumb,
-      type: 'youtube',
+      type: key == 'reelItemRenderer' ? 'short' : 'youtube',
       subtitle: channel,
       channelName: channel,
       channelId: channelId,
       views: views,
       uploaded: uploaded,
+      duration: _text(v['lengthText']),
+    );
+  }
+
+  /// Modern lockup cards (videos, shorts and playlists share this shape).
+  static MediaItem? _lockup(Map v) {
+    final id = (v['contentId'] ?? '') as String;
+    if (id.isEmpty) return null;
+    final kind = (v['contentType'] ?? '').toString();
+    final meta = v['metadata']?['lockupMetadataViewModel'];
+    final title = _text(meta?['title']);
+    if (title.isEmpty) return null;
+    var thumb = '';
+    final sources = v['contentImage']?['thumbnailViewModel']?['image']?['sources'];
+    if (sources is List && sources.isNotEmpty) {
+      thumb = (sources.last['url'] ?? '') as String;
+    }
+    if (thumb.isEmpty) thumb = 'https://i.ytimg.com/vi/$id/hqdefault.jpg';
+    String channel = '';
+    String views = '';
+    final rows = meta?['metadata']?['contentMetadataViewModel']?['metadataRows'];
+    if (rows is List) {
+      for (final row in rows.whereType<Map>()) {
+        for (final part in (row['metadataParts'] as List? ?? const []).whereType<Map>()) {
+          final text = _text(part['text']);
+          if (text.isEmpty) continue;
+          if (channel.isEmpty) {
+            channel = text;
+          } else if (views.isEmpty && !text.contains('ago')) {
+            views = text;
+          }
+        }
+      }
+    }
+    final isPlaylist = kind.contains('PLAYLIST');
+    return MediaItem(
+      id: id,
+      title: title,
+      poster: thumb,
+      type: isPlaylist ? 'playlist' : (kind.contains('SHORTS') ? 'short' : 'youtube'),
+      subtitle: channel,
+      channelName: channel,
+      views: views,
     );
   }
 }

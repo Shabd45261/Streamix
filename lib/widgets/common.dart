@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shimmer/shimmer.dart';
 import '../models.dart';
+import '../profiles/profile_spec.dart';
+import '../services/dominant_color.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
 
@@ -421,7 +423,13 @@ class HeroCarousel extends StatefulWidget {
   final void Function(MediaItem) onTap;
   final void Function(MediaItem)? onPlay;
   final double height;
-  const HeroCarousel({super.key, required this.items, required this.onTap, this.onPlay, this.height = 330});
+
+  /// Chooses the hero treatment: [HeroStyle.posterBackdrop] fills the cell
+  /// with cinematic artwork, [HeroStyle.videoThumbnail] centres a 16:9
+  /// thumbnail on the surface like a giant video card.
+  final HeroStyle style;
+
+  const HeroCarousel({super.key, required this.items, required this.onTap, this.onPlay, this.height = 330, this.style = HeroStyle.posterBackdrop});
 
   @override
   State<HeroCarousel> createState() => _HeroCarouselState();
@@ -495,7 +503,12 @@ class _HeroCarouselState extends State<HeroCarousel> {
               for (final item in widget.items)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 3),
-                  child: _HeroCard(item: item, onTap: () => widget.onTap(item), onPlay: () => (widget.onPlay ?? widget.onTap)(item)),
+                  child: _HeroCard(
+                    item: item,
+                    style: widget.style,
+                    onTap: () => widget.onTap(item),
+                    onPlay: () => (widget.onPlay ?? widget.onTap)(item),
+                  ),
                 ),
             ],
           ),
@@ -505,70 +518,111 @@ class _HeroCarouselState extends State<HeroCarousel> {
   }
 }
 
-class _HeroCard extends StatelessWidget {
+class _HeroCard extends StatefulWidget {
   final MediaItem item;
+  final HeroStyle style;
   final VoidCallback onTap;
   final VoidCallback onPlay;
-  const _HeroCard({required this.item, required this.onTap, required this.onPlay});
+  const _HeroCard({required this.item, required this.style, required this.onTap, required this.onPlay});
+
+  @override
+  State<_HeroCard> createState() => _HeroCardState();
+}
+
+class _HeroCardState extends State<_HeroCard> {
+  Color? _tint;
+
+  String get _artwork => widget.style == HeroStyle.videoThumbnail
+      ? (widget.item.poster.isNotEmpty ? widget.item.poster : widget.item.backdrop)
+      : (widget.item.backdrop.isNotEmpty ? widget.item.backdrop : widget.item.poster);
+
+  @override
+  void initState() {
+    super.initState();
+    _resolveTint();
+  }
+
+  @override
+  void didUpdateWidget(covariant _HeroCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item.poster != widget.item.poster || oldWidget.item.backdrop != widget.item.backdrop) {
+      _tint = null;
+      _resolveTint();
+    }
+  }
+
+  Future<void> _resolveTint() async {
+    final tint = await DominantColor.of(_artwork);
+    if (mounted && tint != null) setState(() => _tint = tint);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final item = widget.item;
     final isYt = item.type == 'youtube' || item.type == 'short';
-    return GestureDetector(
-      onTap: onTap,
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(22),
-        child: Stack(fit: StackFit.expand, children: [
-          NetImage(item.backdrop.isNotEmpty ? item.backdrop : item.poster, fit: BoxFit.cover),
-          const DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [Colors.transparent, Color(0x33000000), Color(0xF2000000)],
-                stops: [.3, .6, 1],
-              ),
+    final tint = _tint;
+    // The artwork's dominant colour tints the actions; plain white/black is
+    // the fallback while (or if) extraction fails.
+    final playBackground = tint ?? Colors.white;
+    final playForeground = tint == null
+        ? Colors.black
+        : (ThemeData.estimateBrightnessForColor(tint) == Brightness.dark ? Colors.white : Colors.black);
+    final card = ClipRRect(
+      borderRadius: BorderRadius.circular(22),
+      child: Stack(fit: StackFit.expand, children: [
+        NetImage(_artwork, fit: BoxFit.cover),
+        const DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Colors.transparent, Color(0x33000000), Color(0xF2000000)],
+              stops: [.3, .6, 1],
             ),
           ),
-          Positioned(
-            left: 16,
-            right: 16,
-            bottom: 14,
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-              Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, height: 1.1)),
-              const SizedBox(height: 5),
-              Text(
-                isYt
-                    ? [item.channelName, item.views, item.uploaded].where((e) => e.isNotEmpty).join(' • ')
-                    : [item.subtitle, item.type == 'series' ? 'Series' : 'Movie'].where((e) => e.isNotEmpty).join(' • '),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: AppColors.muted, fontSize: 11.5),
+        ),
+        Positioned(
+          left: 16,
+          right: 16,
+          bottom: 14,
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Text(item.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, height: 1.1)),
+            const SizedBox(height: 5),
+            Text(
+              isYt
+                  ? [item.channelName, item.views, item.uploaded].where((e) => e.isNotEmpty).join(' • ')
+                  : [item.subtitle, item.type == 'series' ? 'Series' : 'Movie'].where((e) => e.isNotEmpty).join(' • '),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: AppColors.muted, fontSize: 11.5),
+            ),
+            const SizedBox(height: 10),
+            Row(children: [
+              FilledButton.icon(
+                style: FilledButton.styleFrom(backgroundColor: playBackground, foregroundColor: playForeground, visualDensity: VisualDensity.compact),
+                onPressed: widget.onPlay,
+                icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w700)),
               ),
-              const SizedBox(height: 10),
-              Row(children: [
-                FilledButton.icon(
-                  style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black, visualDensity: VisualDensity.compact),
-                  onPressed: onPlay,
-                  icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                  label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  foregroundColor: Colors.white,
+                  side: BorderSide(color: (tint ?? Colors.white).withValues(alpha: .4)),
                 ),
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    foregroundColor: Colors.white,
-                    side: BorderSide(color: Colors.white.withValues(alpha: .4)),
-                  ),
-                  onPressed: onTap,
-                  icon: const Icon(Icons.info_outline, size: 15),
-                  label: const Text('Details'),
-                ),
-              ]),
+                onPressed: widget.onTap,
+                icon: const Icon(Icons.info_outline, size: 15),
+                label: const Text('Details'),
+              ),
             ]),
-          ),
-        ]),
-      ),
+          ]),
+        ),
+      ]),
     );
+    // Both hero styles keep the same full-bleed card; the style only decides
+    // which artwork is preferred, so every profile's hero row reads alike.
+    return GestureDetector(onTap: widget.onTap, child: card);
   }
 }
 
@@ -622,7 +676,7 @@ class EmptyState extends StatelessWidget {
   final VoidCallback? onRetry;
   const EmptyState({super.key, required this.message, this.icon = Icons.wifi_off_rounded, this.onRetry});
   @override
-  Widget build(BuildContext context) => Padding(
+  Widget build(BuildContext context) => SingleChildScrollView(
         padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 48),
         child: Column(mainAxisSize: MainAxisSize.min, children: [
           Icon(icon, size: 52, color: AppColors.muted),

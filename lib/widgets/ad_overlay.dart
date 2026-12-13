@@ -12,13 +12,30 @@ const _vastUrl = 'https://s.magsrv.com/v1/vast.php?idz=6091728';
 class _AdCreative {
   final String mediaUrl;
   final String clickUrl;
-  const _AdCreative(this.mediaUrl, this.clickUrl);
+  final List<String> impressions;
+  final Map<String, List<String>> tracking;
+  const _AdCreative(this.mediaUrl, this.clickUrl, {this.impressions = const [], this.tracking = const {}});
 }
 
 class AdOverlay extends StatefulWidget {
   final String reason;
   final VoidCallback onClose;
   const AdOverlay({super.key, required this.reason, required this.onClose});
+
+  /// Drops the cached creative (memory and disk) so the next ad is fetched
+  /// fresh. Used by Settings → Storage.
+  static Future<void> clearCache() async {
+    _AdOverlayState._cachedMedia = null;
+    _AdOverlayState._cachedClick = null;
+    _AdOverlayState._cachedAt = null;
+    _AdOverlayState._cacheLoaded = true;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.remove('ad_cached_media');
+      await sp.remove('ad_cached_click');
+      await sp.remove('ad_cached_at');
+    } catch (_) {}
+  }
 
   @override
   State<AdOverlay> createState() => _AdOverlayState();
@@ -34,10 +51,17 @@ class _AdOverlayState extends State<AdOverlay> {
   String _clickUrl = '';
   bool _redirected = false;
 
+  /// VAST beacons for the creative currently playing: fired once each, so the
+  /// ad server actually counts the impression even though the creative is
+  /// shown inside our own overlay.
+  final List<String> _impressions = [];
+  final Map<String, List<String>> _tracking = {};
+  final Set<String> _fired = {};
+
   @override
   void initState() {
     super.initState();
-    _loadWatchdog = Timer(const Duration(seconds: 12), _fallback);
+    _loadWatchdog = Timer(const Duration(seconds: 30), _fallback);
     _loadAd();
   }
 
@@ -75,8 +99,16 @@ class _AdOverlayState extends State<AdOverlay> {
   Future<void> _finish() async {
     if (_redirected) return;
     _redirected = true;
-    if (_clickUrl.isNotEmpty) {
-      await _openClick();
+    // The ad is over: open the advertiser in the browser. Whether the user
+    // stays on the page or closes it is entirely up to them.
+    final url = _clickUrl.trim();
+    if (url.isNotEmpty) {
+      final uri = Uri.tryParse(url);
+      if (uri != null) {
+        try {
+          await launchUrl(uri, mode: LaunchMode.externalApplication);
+        } catch (_) {}
+      }
     }
     if (mounted) widget.onClose();
   }
@@ -118,6 +150,22 @@ class _AdOverlayState extends State<AdOverlay> {
     } catch (_) {}
   }
 
+  /// Fires a VAST beacon without blocking the ad UI.
+  void _fire(String url) {
+    if (url.isEmpty) return;
+    unawaited(
+      http
+          .get(Uri.parse(url), headers: _vastHeaders)
+          .timeout(const Duration(seconds: 5))
+          .then((_) {}, onError: (_) {}),
+    );
+  }
+
+  void _fireOnce(String key, String url) {
+    if (url.isEmpty || !_fired.add(key)) return;
+    _fire(url);
+  }
+
   Future<void> _loadAd() async {
     await _ensureCacheLoaded();
     var candidates = <_AdCreative>[];
@@ -130,30 +178,54 @@ class _AdOverlayState extends State<AdOverlay> {
       }
     }
     final cached = _cachedMedia;
-    if (candidates.isEmpty && cached != null && cached.isNotEmpty) {
-      candidates = [_AdCreative(cached, _cachedClick ?? '')];
+    final cachedClick = _cachedClick ?? '';
+    final cacheFresh = _cachedAt != null && DateTime.now().difference(_cachedAt!).inHours < 24;
+    if (candidates.isEmpty && cacheFresh && cached != null && cached.isNotEmpty && cachedClick.isNotEmpty) {
+      candidates = [_AdCreative(cached, cachedClick)];
     }
 
     for (final creative in candidates.take(5)) {
       VideoPlayerController? vc;
+      // The click-through is known as soon as the creative is parsed; keep it
+      // even if the video itself cannot initialise.
+      if (creative.clickUrl.isNotEmpty) _clickUrl = creative.clickUrl;
       try {
         vc = VideoPlayerController.networkUrl(
           Uri.parse(creative.mediaUrl),
           httpHeaders: const {'User-Agent': _ua},
         );
-        await vc.initialize().timeout(const Duration(seconds: 12));
+        await vc.initialize().timeout(const Duration(seconds: 20));
         await vc.play();
-        _clickUrl = creative.clickUrl;
+        _impressions
+          ..clear()
+          ..addAll(creative.impressions);
+        _tracking
+          ..clear()
+          ..addAll(creative.tracking);
+        _fired.clear();
+        for (final url in _impressions) {
+          _fire(url);
+        }
+        _fireOnce('start', _tracking['start']?.first ?? '');
         _saveCache(creative);
         _vc = vc;
         _loading = false;
-        _seconds = 15;
+        final adLength = vc.value.duration;
+        _seconds = adLength > Duration.zero
+            ? (adLength.inMilliseconds / 1000).ceil().clamp(1, 120)
+            : 15;
         _startTimer();
         if (mounted) setState(() {});
         vc.addListener(() {
           final v = vc;
           if (v == null || !mounted) return;
-          if (v.value.isInitialized && !v.value.isPlaying && v.value.position >= v.value.duration && v.value.duration > Duration.zero) {
+          if (!v.value.isInitialized || v.value.duration <= Duration.zero) return;
+          final progress = v.value.position.inMilliseconds / v.value.duration.inMilliseconds;
+          if (progress >= .25) _fireOnce('firstQuartile', _tracking['firstQuartile']?.first ?? '');
+          if (progress >= .50) _fireOnce('midpoint', _tracking['midpoint']?.first ?? '');
+          if (progress >= .75) _fireOnce('thirdQuartile', _tracking['thirdQuartile']?.first ?? '');
+          if (!v.value.isPlaying && v.value.position >= v.value.duration) {
+            _fireOnce('complete', _tracking['complete']?.first ?? '');
             _finish();
           }
         });
@@ -177,6 +249,9 @@ class _AdOverlayState extends State<AdOverlay> {
     final body = res.body;
     var wrapper = '';
     var click = '';
+    var errorUrl = '';
+    final impressions = <String>[];
+    final tracking = <String, List<String>>{};
     final found = <(int, String)>[];
     try {
       final doc = XmlDocument.parse(body);
@@ -192,6 +267,20 @@ class _AdOverlayState extends State<AdOverlay> {
       for (final n in doc.findAllElements('VASTAdTagURI')) {
         final v = n.innerText.trim();
         if (v.startsWith('http')) { wrapper = v; break; }
+      }
+      for (final n in doc.findAllElements('Impression')) {
+        final v = n.innerText.trim();
+        if (v.startsWith('http')) impressions.add(v);
+      }
+      for (final n in doc.findAllElements('Tracking')) {
+        final event = n.getAttribute('event') ?? '';
+        final v = n.innerText.trim();
+        if (event.isEmpty || !v.startsWith('http')) continue;
+        (tracking[event] ??= []).add(v);
+      }
+      for (final n in doc.findAllElements('Error')) {
+        final v = n.innerText.trim();
+        if (v.startsWith('http')) { errorUrl = v; break; }
       }
       for (final n in doc.findAllElements('MediaFile')) {
         final v = n.innerText.trim();
@@ -217,8 +306,13 @@ class _AdOverlayState extends State<AdOverlay> {
     for (final f in found) {
       if (!urls.contains(f.$2)) urls.add(f.$2);
     }
-    if (urls.isNotEmpty) return urls.map((u) => _AdCreative(u, click)).toList();
+    if (urls.isNotEmpty) {
+      return urls.map((u) => _AdCreative(u, click, impressions: impressions, tracking: tracking)).toList();
+    }
     if (wrapper.isNotEmpty) return _resolveVast(wrapper, depth + 1);
+    // Nothing playable: tell the ad server too, otherwise the request looks
+    // like it was served and silently ignored.
+    _fire(errorUrl);
     return [];
   }
 
@@ -232,31 +326,50 @@ class _AdOverlayState extends State<AdOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    final canClose = _seconds <= 0;
-    final isVideoAd = widget.reason == 'video';
-    return Material(
+    final host = Uri.tryParse(_clickUrl)?.host ?? '';
+    return Semantics(
+      label: 'Advertisement',
+      container: true,
+      child: FocusScope(
+        autofocus: true,
+        child: Material(
       color: Colors.black.withValues(alpha: .94),
       child: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(16),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFFC400),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: const Text('AD', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w900, color: Colors.black)),
+              ),
+              const SizedBox(width: 8),
               Expanded(
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  const Text('Sponsored', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                child: Text(
+                  host.isEmpty ? 'Advertisement' : host,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: Colors.white70),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: .12),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.lock_clock_rounded, size: 13, color: Colors.white70),
+                  const SizedBox(width: 6),
                   Text(
-                    widget.reason == 'launch'
-                        ? 'Welcome to Streamix'
-                        : isVideoAd
-                            ? 'Ad before your video'
-                            : 'Ad break',
-                    style: const TextStyle(color: AppColors.muted),
+                    _loading ? 'Loading ad…' : 'Ad · ${_seconds.clamp(0, 999)}s',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                   ),
                 ]),
-              ),
-              FilledButton(
-                onPressed: canClose && !_loading ? _finish : null,
-                child: Text(_loading ? 'Loading ad...' : canClose ? 'Continue' : 'Wait ${_seconds}s'),
               ),
             ]),
             const SizedBox(height: 16),
@@ -308,10 +421,12 @@ class _AdOverlayState extends State<AdOverlay> {
             ),
             const SizedBox(height: 8),
             Text(
-              _clickUrl.isNotEmpty ? 'Tap the ad to visit the advertiser. You will be redirected when the ad ends.' : 'Support Streamix by watching this short ad.',
+              _clickUrl.isNotEmpty ? 'The advertiser opens in your browser when the ad ends.' : 'Support Streamix by watching this short ad.',
               style: const TextStyle(color: AppColors.muted, fontSize: 12),
             ),
           ]),
+        ),
+      ),
         ),
       ),
     );

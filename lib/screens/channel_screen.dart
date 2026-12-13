@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
+import '../design/tokens.dart';
 import '../models.dart';
-import '../player_session.dart';
+import '../profiles/profile_scope.dart';
 import '../services/youtube.dart';
+import '../services/youtube_account.dart';
 import '../theme.dart';
+import '../watch/watch_page.dart';
 import '../widgets/common.dart';
-import 'player_screen.dart';
+import '../widgets/media_actions.dart';
+import '../widgets/primitives/toggle_chip.dart';
 import 'shorts_screen.dart';
 
 class ChannelScreen extends StatefulWidget {
@@ -30,8 +34,7 @@ class ChannelScreen extends StatefulWidget {
   State<ChannelScreen> createState() => _ChannelScreenState();
 }
 
-class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProviderStateMixin {
-  late final TabController _tabs = TabController(length: 3, vsync: this);
+class _ChannelScreenState extends State<ChannelScreen> {
   bool loading = true;
   String name = '';
   String avatar = '';
@@ -39,6 +42,8 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
   String description = '';
   String subscribers = '';
   List<MediaItem> videos = [];
+  List<MediaItem> channelShorts = [];
+  List<MediaItem> channelPlaylists = [];
   bool _subscribed = false;
 
   Color get _avatarColor {
@@ -89,6 +94,16 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
           );
         }).where((v) => v.id.isNotEmpty).toList();
       }
+      // The channel's Videos tab does not list Shorts or playlists, so read
+      // those tabs directly (the same pages the YouTube UI uses).
+      try {
+        final tabs = await Future.wait([
+          YoutubeAccount.channelTab(widget.channelId, 'shorts'),
+          YoutubeAccount.channelTab(widget.channelId, 'playlists'),
+        ]).timeout(const Duration(seconds: 30));
+        channelShorts = tabs[0];
+        channelPlaylists = tabs[1];
+      } catch (_) {}
     }
     if (mounted) setState(() => loading = false);
   }
@@ -119,6 +134,18 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
         source: 'youtube',
       ));
     }
+    for (final v in channelShorts) {
+      add(ShortItem(
+        id: v.id,
+        title: v.title,
+        thumbnail: v.poster,
+        channelName: name,
+        channelAvatar: avatar,
+        channelUrl: widget.channelId,
+        channelId: widget.channelId,
+        source: 'youtube',
+      ));
+    }
     return out;
   }
 
@@ -135,30 +162,26 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
     );
   }
 
-  @override
-  void dispose() {
-    _tabs.dispose();
-    super.dispose();
-  }
-
   Future<void> _playVideo(MediaItem v) async {
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final options = await YoutubeService.streamOptions(v.id);
-    if (mounted) Navigator.pop(context);
-    if (options.isEmpty || !mounted) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Could not resolve this video stream.')));
-      return;
-    }
-    await context.read<PlayerSession>().open(v, options.first.url, qualities: options);
-    if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    Navigator.push(context, MaterialPageRoute(builder: (_) => WatchPage(item: v)));
   }
 
   @override
   Widget build(BuildContext context) {
+    final spec = ProfileScope.of(context);
+    final app = context.watch<AppState>();
     final isAdult = widget.source == 'adult';
     final shorts = _shorts;
-    final longs = isAdult ? <MediaItem>[] : videos.where((v) => v.type != 'short').toList();
-    return Scaffold(
+    final tabs = <String>[
+      'Home',
+      'Videos',
+      if (spec.capabilities.hasShorts) 'Shorts',
+      if (spec.capabilities.hasPlaylists) 'Playlists',
+      'About',
+    ];
+    return DefaultTabController(
+      length: tabs.length,
+      child: Scaffold(
       body: NestedScrollView(
         headerSliverBuilder: (_, __) => [
           SliverAppBar(
@@ -246,43 +269,26 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
                 ],
                 const SizedBox(height: 16),
                 TabBar(
-                  controller: _tabs,
                   isScrollable: true,
                   tabAlignment: TabAlignment.start,
                   dividerColor: Colors.transparent,
                   indicatorColor: AppColors.accent,
-                  tabs: const [
-                    Tab(text: 'Home'),
-                    Tab(text: 'Shorts'),
-                    Tab(text: 'Videos'),
-                  ],
+                  tabs: [for (final label in tabs) Tab(text: label)],
                 ),
               ]),
             ),
           ),
         ],
         body: loading
-            ? const SkeletonHome()
-            : TabBarView(controller: _tabs, children: [
+            ? const SingleChildScrollView(child: SkeletonHome())
+            : TabBarView(children: [
                 _homeGrid(isAdult),
-                shorts.isEmpty
-                    ? const EmptyState(message: 'No shorts on this channel yet', icon: Icons.play_circle_outline)
-                    : GridView.builder(
-                        padding: const EdgeInsets.all(12),
-                        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: (MediaQuery.of(context).size.width / 150).floor().clamp(3, 8), childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
-                        itemCount: shorts.length,
-                        itemBuilder: (_, i) => ShortCard(item: shorts[i], onTap: () => _openShort(i), width: 200),
-                      ),
-                longs.isEmpty
-                    ? const EmptyState(message: 'No long videos loaded', icon: Icons.video_library_outlined)
-                    : ListView.builder(
-                        itemCount: longs.length,
-                        itemBuilder: (_, i) => Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                          child: Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: VideoCard(item: longs[i], width: double.infinity, onTap: () => _playVideo(longs[i])))),
-                        ),
-                      ),
+                _videosTab(),
+                if (spec.capabilities.hasShorts) _shortsTab(shorts),
+                if (spec.capabilities.hasPlaylists) _playlistsTab(app),
+                _aboutTab(),
               ]),
+      ),
       ),
     );
   }
@@ -317,7 +323,8 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
       itemBuilder: (_, i) {
         final v = videos[i];
         return PressableScale(
-          onTap: () => _playVideo(v),
+          onTap: () => v.type == 'short' ? _openShort(_shorts.indexWhere((s) => s.id == v.id)) : _playVideo(v),
+          onLongPress: () => showMediaActions(context, v, source: 'channel'),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Expanded(
               child: ClipRRect(
@@ -333,6 +340,261 @@ class _ChannelScreenState extends State<ChannelScreen> with SingleTickerProvider
           ]),
         );
       },
+    );
+  }
+
+  // ---------------------------------------------------------------- tabs
+
+  int _sort = 0; // 0 = feed order, 1 = A-Z
+
+  Widget _videosTab() {
+    final longs = videos.where((v) => v.type != 'short').toList();
+    if (longs.isEmpty) return EmptyState(message: 'No long videos loaded', icon: Icons.video_library_outlined, onRetry: _retry);
+    final sorted = [...longs];
+    if (_sort == 1) sorted.sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+    return Column(children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+        child: Row(children: [
+          ToggleChip(label: 'Default', selected: _sort == 0, onTap: () => setState(() => _sort = 0)),
+          const SizedBox(width: Space.s),
+          ToggleChip(label: 'A-Z', selected: _sort == 1, onTap: () => setState(() => _sort = 1)),
+        ]),
+      ),
+      Expanded(
+        child: GridView.builder(
+          padding: const EdgeInsets.all(12),
+          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 280, childAspectRatio: 16 / 13, mainAxisSpacing: 10, crossAxisSpacing: 10),
+          itemCount: sorted.length,
+          itemBuilder: (_, i) => VideoCard(
+            item: sorted[i],
+            width: double.infinity,
+            onTap: () => _playVideo(sorted[i]),
+            onLongPress: () => showMediaActions(context, sorted[i], source: 'channel'),
+          ),
+        ),
+      ),
+    ]);
+  }
+
+  Widget _shortsTab(List<ShortItem> shorts) {
+    if (shorts.isEmpty) return const EmptyState(message: 'No shorts on this channel yet', icon: Icons.play_circle_outline);
+    return GridView.builder(
+      padding: const EdgeInsets.all(12),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 150, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
+      itemCount: shorts.length,
+      itemBuilder: (_, i) => ShortCard(item: shorts[i], onTap: () => _openShort(i), width: 200),
+    );
+  }
+
+  Widget _playlistsTab(AppState app) {
+    final names = app.collectionNames;
+    final fromChannel = channelPlaylists;
+    if (names.isEmpty && fromChannel.isEmpty) {
+      return const EmptyState(message: 'No playlists yet.\nSave a video and it will appear here.', icon: Icons.queue_music_rounded);
+    }
+    return ListView(padding: const EdgeInsets.all(12), children: [
+      if (fromChannel.isNotEmpty) ...[
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
+          child: Text('From $name', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800)),
+        ),
+        for (final p in fromChannel)
+          ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(width: 64, height: 36, child: NetImage(p.poster, fallback: Icons.queue_music_rounded)),
+            ),
+            title: Text(p.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text(p.subtitle.isEmpty ? 'Playlist' : p.subtitle),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => _ChannelPlaylistScreen(
+                  playlistId: p.id,
+                  title: p.title,
+                  channelName: name,
+                  channelAvatar: avatar,
+                  channelId: widget.channelId,
+                ),
+              ),
+            ),
+          ),
+        if (names.isNotEmpty) const Divider(height: 24),
+      ],
+      if (names.isNotEmpty)
+        const Padding(
+          padding: EdgeInsets.fromLTRB(4, 4, 4, 8),
+          child: Text('Saved by you', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800)),
+        ),
+      for (final name in names)
+        ListTile(
+          leading: const Icon(Icons.playlist_play),
+          title: Text(name),
+          subtitle: Text('${app.collectionEntries(name).length} videos'),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: () => _openPlaylist(app, name),
+        ),
+    ]);
+  }
+
+  void _openPlaylist(AppState app, String name) {
+    final entries = app.collectionEntries(name);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: Text(name, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+            ),
+            if (entries.isEmpty)
+              const Padding(padding: EdgeInsets.all(16), child: Text('This playlist is empty.'))
+            else
+              for (final e in entries)
+                ListTile(
+                  leading: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: SizedBox(width: 64, height: 36, child: NetImage(e.poster, fallback: Icons.play_circle_outline)),
+                  ),
+                  title: Text(e.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  onTap: () {
+                    Navigator.pop(sheetCtx);
+                    Navigator.push(context, MaterialPageRoute(builder: (_) => WatchPage(item: e.toMedia())));
+                  },
+                ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _aboutTab() {
+    final facts = <(String, String)>[
+      ('Subscribers', subscribers.isEmpty ? 'Not available' : subscribers),
+      if (widget.channelId.isNotEmpty) ('Channel id', widget.channelId),
+      ('Source', widget.source == 'adult' ? 'Adult creator feed' : 'YouTube'),
+      ('Videos loaded', '${videos.length}'),
+      ('Shorts', '${_shorts.length}'),
+      ('Playlists', '${channelPlaylists.length}'),
+    ];
+    return ListView(padding: const EdgeInsets.all(16), children: [
+      if (description.isNotEmpty)
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(16)),
+          child: Text(description, style: const TextStyle(fontSize: 13, height: 1.45)),
+        ),
+      const SizedBox(height: 16),
+      for (final f in facts)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Row(children: [
+            Expanded(child: Text(f.$1, style: const TextStyle(color: AppColors.muted, fontSize: 12.5))),
+            Text(f.$2, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          ]),
+        ),
+    ]);
+  }
+}
+
+/// A YouTube playlist opened from a channel page: reads the playlist page
+/// and lists its videos in order.
+class _ChannelPlaylistScreen extends StatefulWidget {
+  final String playlistId;
+  final String title;
+  final String channelName;
+  final String channelAvatar;
+  final String channelId;
+  const _ChannelPlaylistScreen({
+    required this.playlistId,
+    required this.title,
+    required this.channelName,
+    required this.channelAvatar,
+    required this.channelId,
+  });
+
+  @override
+  State<_ChannelPlaylistScreen> createState() => _ChannelPlaylistScreenState();
+}
+
+class _ChannelPlaylistScreenState extends State<_ChannelPlaylistScreen> {
+  late Future<List<MediaItem>> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = YoutubeAccount.playlistVideos(widget.playlistId);
+  }
+
+  void _retry() {
+    setState(() => _future = YoutubeAccount.playlistVideos(widget.playlistId));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+      body: FutureBuilder<List<MediaItem>>(
+        future: _future,
+        builder: (context, snap) {
+          if (snap.connectionState != ConnectionState.done) {
+            return const SingleChildScrollView(child: SkeletonHome());
+          }
+          final items = snap.data ?? const <MediaItem>[];
+          if (items.isEmpty) {
+            return EmptyState(message: 'Could not load this playlist', icon: Icons.queue_music_rounded, onRetry: _retry);
+          }
+          return ListView.separated(
+            padding: const EdgeInsets.all(12),
+            itemCount: items.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (_, i) {
+              final v = items[i];
+              return ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: SizedBox(width: 96, height: 54, child: NetImage(v.poster, fallback: Icons.play_circle_outline)),
+                ),
+                title: Text(v.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                subtitle: Text(
+                  [if (v.channelName.isNotEmpty) v.channelName, if (v.views.isNotEmpty) v.views].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11),
+                ),
+                trailing: v.duration.isNotEmpty ? Text(v.duration, style: const TextStyle(fontSize: 11)) : null,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => WatchPage(
+                      item: MediaItem(
+                        id: v.id,
+                        title: v.title,
+                        poster: v.poster,
+                        backdrop: v.poster,
+                        type: 'youtube',
+                        subtitle: v.channelName,
+                        channelName: v.channelName.isNotEmpty ? v.channelName : widget.channelName,
+                        channelAvatar: widget.channelAvatar,
+                        channelId: v.channelId.isNotEmpty ? v.channelId : widget.channelId,
+                        duration: v.duration,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
     );
   }
 }

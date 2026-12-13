@@ -160,7 +160,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
   /// pages start instantly.
   void _prefetch(int index) {
     if (ctx != 'youtube') return;
-    for (var k = index; k < index + 10 && k < items.length; k++) {
+    for (var k = index; k < index + 3 && k < items.length; k++) {
       final item = items[k];
       if (item.streamUrl.isEmpty) {
         YoutubeService.streamUrl(item.id).then((url) {
@@ -314,8 +314,6 @@ class _ShortsScreenState extends State<ShortsScreen> {
       if (mounted) setState(() {});
       _ensure(index + 1);
       if (index > 0) _ensure(index - 1);
-      _prefetch(index);
-      _bankAhead(index);
     } catch (_) {
       _initializing.remove(index);
       if (mounted) setState(() => _failed.add(index));
@@ -343,8 +341,6 @@ class _ShortsScreenState extends State<ShortsScreen> {
     _controllers[i]?.play();
     _ensure(i);
     _ensure(i + 1);
-    _ensure(i + 2);
-    _ensure(i + 3);
     if (i > 0) _ensure(i - 1);
     _prefetch(i);
     _bankAhead(i);
@@ -354,7 +350,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
   /// Banks the next unseen shorts on disk (Su-Tube's ShortsBank idea), so
   /// they start instantly even after the app was closed and reopened.
   void _bankAhead(int index) {
-    for (var k = index + 1; k < index + 1 + ShortsBank.size && k < items.length; k++) {
+    for (var k = index + 1; k < index + 3 && k < items.length; k++) {
       final item = items[k];
       if (ShortsBank.has(item.id)) continue;
       final headers = ctx == 'adult'
@@ -452,7 +448,15 @@ class _ShortsScreenState extends State<ShortsScreen> {
       backgroundColor: Colors.black,
       body: Stack(children: [
         if (loading)
-          const Center(child: CircularProgressIndicator())
+          const Center(
+            child: AspectRatio(
+              aspectRatio: 9 / 16,
+              child: Stack(fit: StackFit.expand, children: [
+                ShimmerBox(radius: 0),
+                Center(child: CircularProgressIndicator(strokeWidth: 2.5)),
+              ]),
+            ),
+          )
         else if (items.isEmpty)
           EmptyState(
             message: isAdult ? 'No adult shorts loaded.\nCheck your connection and retry.' : 'No YouTube shorts loaded.',
@@ -665,12 +669,15 @@ class _ShortsScreenState extends State<ShortsScreen> {
             ),
           ])
         else
-          // While buffering keep the screen neutral: no blurred thumbnail,
-          // just the loading ring.
-          const ColoredBox(
-            color: Colors.black,
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2.5)),
-          ),
+          // Buffering: keep the artwork visible under the ring instead of a
+          // black hole, so the page never flashes empty.
+          Stack(fit: StackFit.expand, children: [
+            if (item.thumbnail.isNotEmpty)
+              Opacity(opacity: .35, child: NetImage(item.thumbnail, fallback: Icons.play_circle_outline))
+            else
+              const ColoredBox(color: AppColors.surface),
+            const Center(child: CircularProgressIndicator(strokeWidth: 2.5)),
+          ]),
         // Like animation
         if (_animKey == item.id)
           TweenAnimationBuilder<double>(
@@ -709,7 +716,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
         Positioned(
           left: 14,
           right: 70,
-          bottom: 18,
+          bottom: 18 + MediaQuery.viewPaddingOf(context).bottom,
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             GestureDetector(
               onTap: () => _openChannel(item),
@@ -723,7 +730,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
             const SizedBox(height: 10),
             GestureDetector(
               onTap: () => setState(() => _captionOpen = !_captionOpen),
-              child: Text(item.title, maxLines: _captionOpen ? null : 2, overflow: _captionOpen ? null : TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, height: 1.3)),
+              child: Text(item.title, maxLines: _captionOpen ? 8 : 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, height: 1.3)),
             ),
             const SizedBox(height: 6),
             Row(children: [
@@ -735,7 +742,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
         ),
         Positioned(
           right: 12,
-          bottom: 26,
+          bottom: 26 + MediaQuery.viewPaddingOf(context).bottom,
           child: Column(children: [
             _actionButton(
               icon: liked.contains(item.id) ? Icons.favorite : Icons.favorite_border,

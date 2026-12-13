@@ -1,0 +1,421 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// One CloudStream extension repository (a `repo.json`).
+class ExtensionRepo {
+  final String url;
+  final String name;
+  final String description;
+  final String iconUrl;
+  final List<String> pluginLists;
+
+  const ExtensionRepo({
+    required this.url,
+    this.name = '',
+    this.description = '',
+    this.iconUrl = '',
+    this.pluginLists = const [],
+  });
+
+  Map<String, dynamic> toJson() => {
+        'url': url,
+        'name': name,
+        'description': description,
+        'iconUrl': iconUrl,
+        'pluginLists': pluginLists,
+      };
+
+  factory ExtensionRepo.fromJson(Map<String, dynamic> j) => ExtensionRepo(
+        url: j['url'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        description: j['description'] as String? ?? '',
+        iconUrl: j['iconUrl'] as String? ?? '',
+        pluginLists: (j['pluginLists'] as List? ?? const []).map((e) => e.toString()).toList(),
+      );
+}
+
+/// One plugin entry from a repository's plugin list.
+class ExtensionPlugin {
+  final String internalName;
+  final String name;
+  final int version;
+  final String description;
+  final List<String> authors;
+  final String language;
+  final List<String> tvTypes;
+  final String url;
+  final int status;
+  final int apiVersion;
+  final String fileHash;
+  final String iconUrl;
+  final String repositoryUrl;
+  final String repoName;
+
+  const ExtensionPlugin({
+    required this.internalName,
+    required this.name,
+    required this.version,
+    required this.url,
+    this.description = '',
+    this.authors = const [],
+    this.language = '',
+    this.tvTypes = const [],
+    this.status = 1,
+    this.apiVersion = 1,
+    this.fileHash = '',
+    this.iconUrl = '',
+    this.repositoryUrl = '',
+    this.repoName = '',
+  });
+
+  /// `status`: 0 down, 1 working, 2 slow, 3 beta only.
+  bool get working => status == 1 || status == 3;
+
+  factory ExtensionPlugin.fromJson(Map j, {String repoName = ''}) => ExtensionPlugin(
+        internalName: (j['internalName'] ?? '').toString(),
+        name: (j['name'] ?? '').toString(),
+        version: int.tryParse((j['version'] ?? 0).toString()) ?? 0,
+        description: (j['description'] ?? '').toString(),
+        authors: (j['authors'] as List? ?? const []).map((e) => e.toString()).toList(),
+        language: (j['language'] ?? '').toString(),
+        tvTypes: (j['tvTypes'] as List? ?? const []).map((e) => e.toString()).toList(),
+        url: (j['url'] ?? '').toString(),
+        status: int.tryParse((j['status'] ?? 1).toString()) ?? 1,
+        apiVersion: int.tryParse((j['apiVersion'] ?? 1).toString()) ?? 1,
+        fileHash: (j['fileHash'] ?? '').toString(),
+        iconUrl: (j['iconUrl'] ?? '').toString(),
+        repositoryUrl: (j['repositoryUrl'] ?? '').toString(),
+        repoName: repoName,
+      );
+}
+
+/// A downloaded extension package (`.cs3`) on disk.
+class InstalledExtension {
+  final String internalName;
+  final String name;
+  final int version;
+  final String path;
+  final String iconUrl;
+  final List<String> authors;
+  final List<String> tvTypes;
+  final String language;
+  final bool enabled;
+
+  const InstalledExtension({
+    required this.internalName,
+    required this.name,
+    required this.version,
+    required this.path,
+    this.iconUrl = '',
+    this.authors = const [],
+    this.tvTypes = const [],
+    this.language = '',
+    this.enabled = true,
+  });
+
+  InstalledExtension copyWith({bool? enabled}) => InstalledExtension(
+        internalName: internalName,
+        name: name,
+        version: version,
+        path: path,
+        iconUrl: iconUrl,
+        authors: authors,
+        tvTypes: tvTypes,
+        language: language,
+        enabled: enabled ?? this.enabled,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'internalName': internalName,
+        'name': name,
+        'version': version,
+        'path': path,
+        'iconUrl': iconUrl,
+        'authors': authors,
+        'tvTypes': tvTypes,
+        'language': language,
+        'enabled': enabled,
+      };
+
+  factory InstalledExtension.fromJson(Map<String, dynamic> j) => InstalledExtension(
+        internalName: j['internalName'] as String? ?? '',
+        name: j['name'] as String? ?? '',
+        version: (j['version'] as num?)?.toInt() ?? 0,
+        path: j['path'] as String? ?? '',
+        iconUrl: j['iconUrl'] as String? ?? '',
+        authors: (j['authors'] as List? ?? const []).map((e) => e.toString()).toList(),
+        tvTypes: (j['tvTypes'] as List? ?? const []).map((e) => e.toString()).toList(),
+        language: j['language'] as String? ?? '',
+        enabled: j['enabled'] as bool? ?? true,
+      );
+}
+
+/// CloudStream extension repositories, plugin lists and downloaded packages.
+///
+/// This is the data half of CloudStream's extension system: add a repository
+/// by URL or shortcode, read its plugin lists, download/update/remove the
+/// `.cs3` packages and remember which are enabled. Executing the packages
+/// needs a native CloudStream runtime host (see the README in each repo); the
+/// manager deliberately does not pretend to run them.
+class ExtensionManager extends ChangeNotifier {
+  ExtensionManager._();
+  static final ExtensionManager instance = ExtensionManager._();
+
+  static const _reposKey = 'ext_repos';
+  static const _installedKey = 'ext_installed';
+
+  /// Community shortcodes for the most common repositories. Anything else can
+  /// be pasted as a full URL.
+  static const shortcodes = <String, String>{
+    'cspr': 'https://raw.githubusercontent.com/recloudstream/extensions/master/repo.json',
+    'megarepo': 'https://raw.githubusercontent.com/self-similarity/MegaRepo/builds/repo.json',
+    'csx': 'https://raw.githubusercontent.com/SaurabhKaperwan/CSX/builds/CS.json',
+    'raghav766': 'https://raw.githubusercontent.com/KSHITIJ8473/raghav/builds/repo.json',
+    'storm': 'https://raw.githubusercontent.com/Stormunbother12/storm-extensions/builds/repo.json',
+  };
+
+  final List<ExtensionRepo> _repos = [];
+  final Map<String, InstalledExtension> _installed = {};
+  List<ExtensionPlugin> _available = const [];
+  bool _loading = false;
+  String? _error;
+  bool _loaded = false;
+
+  List<ExtensionRepo> get repos => List.unmodifiable(_repos);
+  List<ExtensionPlugin> get available => _available;
+  List<InstalledExtension> get installed => _installed.values.toList();
+  bool get loading => _loading;
+  String? get error => _error;
+
+  Future<void> load() async {
+    if (_loaded) return;
+    _loaded = true;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final repos = sp.getString(_reposKey);
+      if (repos != null) {
+        for (final e in (jsonDecode(repos) as List)) {
+          if (e is Map) _repos.add(ExtensionRepo.fromJson(Map<String, dynamic>.from(e)));
+        }
+      }
+      final installed = sp.getString(_installedKey);
+      if (installed != null) {
+        for (final e in (jsonDecode(installed) as List)) {
+          if (e is Map) {
+            final ext = InstalledExtension.fromJson(Map<String, dynamic>.from(e));
+            if (ext.internalName.isNotEmpty) _installed[ext.internalName] = ext;
+          }
+        }
+      }
+    } catch (_) {}
+    notifyListeners();
+    if (_repos.isNotEmpty) await refresh();
+  }
+
+  /// Accepts a full repo URL, a bare host/path or a known shortcode.
+  String resolve(String input) {
+    final value = input.trim();
+    if (value.isEmpty) return '';
+    final short = shortcodes[value.toLowerCase()];
+    if (short != null) return short;
+    if (value.startsWith('http://') || value.startsWith('https://')) return value;
+    if (value.contains('.') || value.contains('/')) return 'https://$value';
+    return value;
+  }
+
+  Future<bool> addRepo(String input) async {
+    final url = resolve(input);
+    if (url.isEmpty || !url.startsWith('http')) {
+      _error = 'Paste a repository link or a shortcode.';
+      notifyListeners();
+      return false;
+    }
+    if (_repos.any((r) => r.url == url)) {
+      _error = 'That repository is already added.';
+      notifyListeners();
+      return false;
+    }
+    final repo = await _fetchRepo(url);
+    if (repo == null) {
+      _error = 'Could not read a CloudStream repository at that address.';
+      notifyListeners();
+      return false;
+    }
+    _repos.add(repo);
+    await _saveRepos();
+    await refresh();
+    return true;
+  }
+
+  Future<void> removeRepo(String url) async {
+    _repos.removeWhere((r) => r.url == url);
+    await _saveRepos();
+    await refresh();
+  }
+
+  Future<ExtensionRepo?> _fetchRepo(String url) async {
+    try {
+      final res = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) return null;
+      final data = jsonDecode(res.body);
+      if (data is! Map) return null;
+      final manifest = (data['manifestVersion'] as num?)?.toInt() ?? 1;
+      if (manifest > 1) return null;
+      final lists = (data['pluginLists'] as List? ?? const [])
+          .map((e) => e.toString())
+          .where((e) => e.startsWith('http'))
+          .toList();
+      if (lists.isEmpty) return null;
+      return ExtensionRepo(
+        url: url,
+        name: (data['name'] ?? url).toString(),
+        description: (data['description'] ?? '').toString(),
+        iconUrl: (data['iconUrl'] ?? '').toString(),
+        pluginLists: lists,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> refresh() async {
+    if (_repos.isEmpty) {
+      _available = const [];
+      notifyListeners();
+      return;
+    }
+    _loading = true;
+    _error = null;
+    notifyListeners();
+    final byName = <String, ExtensionPlugin>{};
+    for (final repo in _repos) {
+      for (final listUrl in repo.pluginLists) {
+        try {
+          final res = await http.get(Uri.parse(listUrl)).timeout(const Duration(seconds: 20));
+          if (res.statusCode != 200) continue;
+          final data = jsonDecode(res.body);
+          List? entries;
+          if (data is List) {
+            entries = data;
+          } else if (data is Map) {
+            entries = data['plugins'] as List?;
+            if (entries == null) {
+              for (final value in data.values) {
+                if (value is List) {
+                  entries = value;
+                  break;
+                }
+              }
+            }
+          }
+          for (final e in (entries ?? const []).whereType<Map>()) {
+            final plugin = ExtensionPlugin.fromJson(e, repoName: repo.name);
+            if (plugin.internalName.isEmpty || !plugin.url.startsWith('http')) continue;
+            final old = byName[plugin.internalName];
+            if (old == null || plugin.version > old.version) byName[plugin.internalName] = plugin;
+          }
+        } catch (_) {}
+      }
+    }
+    _available = byName.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    _loading = false;
+    notifyListeners();
+  }
+
+  bool isInstalled(ExtensionPlugin p) => _installed.containsKey(p.internalName);
+
+  bool hasUpdate(ExtensionPlugin p) {
+    final current = _installed[p.internalName];
+    return current != null && p.version > current.version;
+  }
+
+  Future<bool> install(ExtensionPlugin p) async {
+    try {
+      final res = await http.get(Uri.parse(p.url)).timeout(const Duration(minutes: 2));
+      final bytes = res.bodyBytes;
+      if (res.statusCode != 200 || bytes.length < 1000) {
+        _error = 'Download failed for ${p.name}.';
+        notifyListeners();
+        return false;
+      }
+      // A .cs3 is a ZIP: reject an HTML error page saved under a .cs3 name.
+      if (!(bytes.length > 4 && bytes[0] == 0x50 && bytes[1] == 0x4B)) {
+        _error = '${p.name} is not a valid extension package.';
+        notifyListeners();
+        return false;
+      }
+      final dir = await _extensionsDir();
+      final file = File('${dir.path}${Platform.pathSeparator}${p.internalName}-${p.version}.cs3');
+      await file.writeAsBytes(bytes);
+      final previous = _installed[p.internalName];
+      if (previous != null && previous.path != file.path) {
+        try {
+          await File(previous.path).delete();
+        } catch (_) {}
+      }
+      _installed[p.internalName] = InstalledExtension(
+        internalName: p.internalName,
+        name: p.name,
+        version: p.version,
+        path: file.path,
+        iconUrl: p.iconUrl,
+        authors: p.authors,
+        tvTypes: p.tvTypes,
+        language: p.language,
+        enabled: previous?.enabled ?? true,
+      );
+      await _saveInstalled();
+      notifyListeners();
+      return true;
+    } catch (_) {
+      _error = 'Download failed for ${p.name}.';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  Future<void> uninstall(String internalName) async {
+    final ext = _installed.remove(internalName);
+    if (ext != null) {
+      try {
+        await File(ext.path).delete();
+      } catch (_) {}
+    }
+    await _saveInstalled();
+    notifyListeners();
+  }
+
+  Future<void> setEnabled(String internalName, bool enabled) async {
+    final ext = _installed[internalName];
+    if (ext == null) return;
+    _installed[internalName] = ext.copyWith(enabled: enabled);
+    await _saveInstalled();
+    notifyListeners();
+  }
+
+  Future<Directory> _extensionsDir() async {
+    final base = await getApplicationSupportDirectory();
+    final dir = Directory('${base.path}${Platform.pathSeparator}extensions');
+    if (!await dir.exists()) await dir.create(recursive: true);
+    return dir;
+  }
+
+  Future<void> _saveRepos() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_reposKey, jsonEncode(_repos.map((r) => r.toJson()).toList()));
+    } catch (_) {}
+  }
+
+  Future<void> _saveInstalled() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_installedKey, jsonEncode(_installed.values.map((e) => e.toJson()).toList()));
+    } catch (_) {}
+  }
+}

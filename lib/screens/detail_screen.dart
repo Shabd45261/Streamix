@@ -263,7 +263,7 @@ class _DetailScreenState extends State<DetailScreen> {
             ),
           ),
         ],
-        const SliverToBoxAdapter(child: SizedBox(height: 40)),
+        SliverToBoxAdapter(child: SizedBox(height: 40 + MediaQuery.viewPaddingOf(context).bottom)),
       ]),
     );
   }

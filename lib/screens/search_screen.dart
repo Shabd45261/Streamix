@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../models.dart';
 import '../player_session.dart';
+import '../profiles/profile_scope.dart';
 import '../services/castle.dart';
 import '../services/fikfap.dart';
 import '../services/pornhat.dart';
@@ -15,6 +16,7 @@ import 'channel_screen.dart';
 import 'detail_screen.dart';
 import 'player_screen.dart';
 import 'shorts_screen.dart';
+import '../watch/watch_page.dart';
 
 class SearchScreen extends StatefulWidget {
   const SearchScreen({super.key});
@@ -45,43 +47,44 @@ class _SearchScreenState extends State<SearchScreen> {
       _loading = true;
       _searched = true;
     });
-    final profile = context.read<AppState>().profile;
+    final spec = ProfileScope.specOf(context);
     List<MediaItem> media = [];
     List<ShortItem> shorts = [];
     List<MediaItem> channels = [];
-    if (profile == ProfileType.movies) {
-      media = await CastleService.search(query);
-    } else if (profile == ProfileType.youtube) {
-      media = await YoutubeService.search(query, withChannelAvatars: true);
-      channels = YoutubeService.channelsFromVideos(media, query);
-    } else {
-      final porn = await PornHatService.search(query);
-      final fik = await FikfapService.search(query);
-      media = porn;
-      shorts = fik;
-      if (shorts.isEmpty) shorts = await RedgifsService.search(query);
-      // Build channel-like results from adult shorts authors matching query.
-      final ql = query.toLowerCase();
-      final seenC = <String>{};
-      for (final s in shorts) {
-        final name = s.channelName.trim();
-        final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
-        if (id.isEmpty || !seenC.add(id)) continue;
-        if (name.toLowerCase().contains(ql) || ql.contains(name.toLowerCase().replaceFirst('@', ''))) {
-          channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
-        }
-      }
-      // If no name match, still show top unique creators from results.
-      if (channels.isEmpty) {
-        final seenC2 = <String>{};
+    switch (spec.contentSource) {
+      case ContentSource.catalog:
+        media = await CastleService.search(query);
+      case ContentSource.youtube:
+        media = await YoutubeService.search(query, withChannelAvatars: true);
+        channels = YoutubeService.channelsFromVideos(media, query);
+      case ContentSource.adult:
+        final porn = await PornHatService.search(query);
+        final fik = await FikfapService.search(query);
+        media = porn;
+        shorts = fik;
+        if (shorts.isEmpty) shorts = await RedgifsService.search(query);
+        // Build channel-like results from adult shorts authors matching query.
+        final ql = query.toLowerCase();
+        final seenC = <String>{};
         for (final s in shorts) {
           final name = s.channelName.trim();
           final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
-          if (id.isEmpty || !seenC2.add(id)) continue;
-          channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
-          if (channels.length >= 6) break;
+          if (id.isEmpty || !seenC.add(id)) continue;
+          if (name.toLowerCase().contains(ql) || ql.contains(name.toLowerCase().replaceFirst('@', ''))) {
+            channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
+          }
         }
-      }
+        // If no name match, still show top unique creators from results.
+        if (channels.isEmpty) {
+          final seenC2 = <String>{};
+          for (final s in shorts) {
+            final name = s.channelName.trim();
+            final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
+            if (id.isEmpty || !seenC2.add(id)) continue;
+            channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
+            if (channels.length >= 6) break;
+          }
+        }
     }
     if (!mounted) return;
     final seenM = <String>{};
@@ -105,12 +108,8 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _playYoutube(MediaItem m) async {
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final options = await YoutubeService.streamOptions(m.id);
-    if (mounted) Navigator.pop(context);
-    if (options.isEmpty || !mounted) return;
-    await context.read<PlayerSession>().open(m, options.first.url, qualities: options);
-    if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    // The Watch page owns stream resolution and playback for YouTube items.
+    Navigator.push(context, MaterialPageRoute(builder: (_) => WatchPage(item: m)));
   }
 
   Future<void> _playAdult(MediaItem m) async {
@@ -132,8 +131,8 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   void _openChannelItem(MediaItem c) {
-    final profile = context.read<AppState>().profile;
-    final isAdult = profile == ProfileType.adult;
+    final spec = ProfileScope.specOf(context);
+    final isAdult = spec.contentSource == ContentSource.adult;
     final channelShorts = _shorts.where((s) => (c.channelId.isNotEmpty && s.channelId == c.channelId) || s.channelName == c.title).toList();
     Navigator.push(
       context,
@@ -153,7 +152,7 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
-    final profile = app.profile;
+    final spec = ProfileScope.of(context);
     final recent = app.recentSearches;
     final wide = MediaQuery.of(context).size.width >= 700;
     return Center(
@@ -169,7 +168,7 @@ class _SearchScreenState extends State<SearchScreen> {
           textInputAction: TextInputAction.search,
           onSubmitted: _search,
           decoration: InputDecoration(
-            hintText: 'Search ${profile.label}...',
+            hintText: spec.searchHint,
             prefixIcon: const Icon(Icons.search),
             suffixIcon: Row(mainAxisSize: MainAxisSize.min, children: [
               if (_searched)
@@ -222,14 +221,14 @@ class _SearchScreenState extends State<SearchScreen> {
                 contentPadding: EdgeInsets.zero,
                 leading: Avatar(url: c.channelAvatar, name: c.channelName.isNotEmpty ? c.channelName : c.title, radius: 22),
                 title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: Text(c.subtitle.isNotEmpty ? c.subtitle : (profile == ProfileType.youtube ? 'YouTube channel' : 'Creator'), style: const TextStyle(color: AppColors.muted, fontSize: 12)),
+                subtitle: Text(c.subtitle.isNotEmpty ? c.subtitle : (spec.contentSource == ContentSource.youtube ? 'YouTube channel' : 'Creator'), style: const TextStyle(color: AppColors.muted, fontSize: 12)),
                 trailing: const Icon(Icons.chevron_right, color: AppColors.muted),
                 onTap: () => _openChannelItem(c),
               ),
           ],
           if (_media.isNotEmpty) ...[
             const SizedBox(height: 16),
-            if (profile == ProfileType.movies || profile == ProfileType.adult)
+            if (spec.contentSource != ContentSource.youtube)
               for (final m in _media)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 12),
@@ -285,7 +284,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   context,
                   MaterialPageRoute(
                     builder: (_) => ShortsScreen(
-                      contextType: profile == ProfileType.adult ? 'adult' : 'youtube',
+                      contextType: spec.shortsContext ?? 'youtube',
                       seedItems: _shorts,
                       initialIndex: i,
                     ),

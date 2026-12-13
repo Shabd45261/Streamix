@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -6,8 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:video_player/video_player.dart';
 import 'app_state.dart';
 import 'models.dart';
+import 'player/player_controller.dart';
 import 'services/feed_engine.dart';
 import 'services/youtube.dart';
+import 'utils/chapters.dart';
 
 class SubtitleCue {
   final Duration start;
@@ -19,7 +22,7 @@ class SubtitleCue {
 
 /// Keeps a single video alive across the full-screen player and the mini bar,
 /// and owns playback state (quality, audio track, subtitles, resume position).
-class PlayerSession extends ChangeNotifier {
+class PlayerSession extends ChangeNotifier implements PlayerController {
   PlayerSession(this.appState);
 
   final AppState appState;
@@ -36,6 +39,7 @@ class PlayerSession extends ChangeNotifier {
   bool switchingSource = false;
   bool allSourcesFailed = false;
   bool _recovering = false;
+  bool _pausedForAd = false;
 
   static const _ua = 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
 
@@ -56,7 +60,81 @@ class PlayerSession extends ChangeNotifier {
   Timer? _saveTimer;
   SharedPreferences? _sp;
 
+  double _volume = 1.0;
+  bool _muted = false;
+
+  @override
   bool get hasVideo => controller != null && controller!.value.isInitialized;
+
+  // ---------------------------------------------------- PlayerController API
+  // UI code uses these (and buildSurface/playbackTicker) instead of touching
+  // the engine controller.
+
+  static const _silent = _SilentListenable();
+
+  @override
+  PlayerCapabilities get capabilities => PlayerCapabilities(
+        hasQualityList: streams.length > 1,
+        hasAudioTracks: audioTracks.isNotEmpty,
+        hasSubtitleTracks: cues.isNotEmpty,
+        hasChapters: chapters.length >= 3,
+        hasNextEpisode: currentEpisode != null,
+        // Android Picture-in-picture is native; desktop has no PiP backend yet,
+        // so the UI hides the control there instead of pretending.
+        supportsPiP: Platform.isAndroid,
+      );
+
+  /// Chapter markers parsed from the current item's description.
+  List<ChapterMark> get chapters => parseChapters(item?.description ?? '');
+
+  @override
+  bool get isPlaying => controller?.value.isPlaying ?? false;
+
+  @override
+  bool get isBuffering => controller?.value.isBuffering ?? loading;
+
+  @override
+  Duration get position => controller?.value.position ?? Duration.zero;
+
+  @override
+  Duration get duration => controller?.value.duration ?? Duration.zero;
+
+  @override
+  double get aspectRatio {
+    final ratio = controller?.value.aspectRatio ?? 0;
+    return ratio <= 0 ? 16 / 9 : ratio;
+  }
+
+  @override
+  List<PlayerBufferedRange> get buffered {
+    final ranges = controller?.value.buffered ?? const <DurationRange>[];
+    return [for (final r in ranges) PlayerBufferedRange(r.start, r.end)];
+  }
+
+  @override
+  double get volume => _volume;
+
+  @override
+  bool get muted => _muted;
+
+  @override
+  Listenable get playbackTicker => controller ?? _silent;
+
+  @override
+  Size get videoSize => controller?.value.size ?? Size.zero;
+
+  @override
+  Widget buildSurface(BuildContext context) {
+    final c = controller;
+    if (c == null || !c.value.isInitialized) return const SizedBox.shrink();
+    return VideoPlayer(c);
+  }
+
+  @override
+  void play() => controller?.play();
+
+  @override
+  void pause() => controller?.pause();
 
   String _resumeKey(MediaItem media, EpisodeItem? episode) =>
       episode == null ? 'pos_${media.id}' : 'pos_${media.id}_${episode.season}_${episode.episode}';
@@ -81,7 +159,10 @@ class PlayerSession extends ChangeNotifier {
     FeedEngine.instance.recordOpen(FeedEngine.profileForType(media.type), id: media.id, title: media.title, channel: media.channelName);
     // Pre-roll ad for every video play (not shorts, not trailers, not internal source switches).
     if (recordHistory && !media.id.startsWith('trailer-')) {
-      appState.triggerVideoAd();
+      appState.maybeTriggerVideoAd(
+        media.type,
+        episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id,
+      );
     }
     if (recordHistory && !media.id.startsWith('trailer-')) {
       final historyId = episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id;
@@ -129,16 +210,26 @@ class PlayerSession extends ChangeNotifier {
       tried.add(index);
       VideoPlayerController? candidate;
       try {
-        candidate = VideoPlayerController.networkUrl(
-          Uri.parse(streams[index].url),
-          httpHeaders: {'User-Agent': _ua, ...streams[index].headers},
-        );
+        final source = streams[index];
+        candidate = source.url.startsWith('file://')
+            ? VideoPlayerController.file(File(Uri.parse(source.url).toFilePath()))
+            : VideoPlayerController.networkUrl(
+                Uri.parse(source.url),
+                httpHeaders: {'User-Agent': _ua, ...source.headers},
+              );
         await candidate.initialize().timeout(const Duration(seconds: 15));
+        await candidate.setVolume(_muted ? 0 : _volume);
         controller = candidate;
         streamIndex = index;
         streamUrl = streams[index].url;
         candidate.addListener(_onTick);
         _sp ??= await SharedPreferences.getInstance();
+        final memoryId = episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id;
+        final savedSpeed = _sp?.getDouble('speed_$memoryId');
+        if (savedSpeed != null && savedSpeed >= .25 && savedSpeed <= 3) {
+          speed = savedSpeed;
+          await candidate.setPlaybackSpeed(savedSpeed);
+        }
         if (startAt != null && startAt > Duration.zero) {
           await candidate.seekTo(startAt);
         } else {
@@ -149,11 +240,17 @@ class PlayerSession extends ChangeNotifier {
           }
         }
         await candidate.play();
-        // Don't play behind a pre-roll ad.
+        // Don't play behind a pre-roll ad; resume as soon as it closes.
         if (appState.showAd) {
           await candidate.pause();
+          _pausedForAd = true;
+          appState.addListener(_resumeAfterAd);
         }
         await loadAudioTracks();
+        final savedAudio = _sp?.getString('audio_$memoryId');
+        if (savedAudio != null && audioTracks.any((t) => t.id == savedAudio) && savedAudio != audioTrackId) {
+          await selectAudioTrack(savedAudio);
+        }
         _startSaveTimer();
         error = null;
         break;
@@ -234,10 +331,12 @@ class PlayerSession extends ChangeNotifier {
     await old?.dispose();
     VideoPlayerController? candidate;
     try {
-      candidate = VideoPlayerController.networkUrl(
-        Uri.parse(streams[next].url),
-        httpHeaders: {'User-Agent': _ua, ...streams[next].headers},
-      );
+      candidate = streams[next].url.startsWith('file://')
+          ? VideoPlayerController.file(File(Uri.parse(streams[next].url).toFilePath()))
+          : VideoPlayerController.networkUrl(
+              Uri.parse(streams[next].url),
+              httpHeaders: {'User-Agent': _ua, ...streams[next].headers},
+            );
       await candidate.initialize().timeout(const Duration(seconds: 15));
       controller = candidate;
       streamIndex = next;
@@ -274,6 +373,8 @@ class PlayerSession extends ChangeNotifier {
     try {
       await controller?.selectAudioTrack(id);
       audioTrackId = id;
+      final memory = _memoryId;
+      if (memory != null) _sp?.setString('audio_$memory', id);
       notifyListeners();
     } catch (_) {}
   }
@@ -328,14 +429,41 @@ class PlayerSession extends ChangeNotifier {
     return out;
   }
 
+  /// Per-title memory key (episode-aware) for speed and audio choices.
+  String? get _memoryId {
+    final it = item;
+    if (it == null) return null;
+    final ep = currentEpisode;
+    return ep != null ? '${it.id}:${ep.season}:${ep.episode}' : it.id;
+  }
+
+  @override
   void setSpeed(double value) {
     speed = value;
     controller?.setPlaybackSpeed(value);
+    final id = _memoryId;
+    if (id != null) _sp?.setDouble('speed_$id', value);
+    notifyListeners();
+  }
+
+  @override
+  void setVolume(double value) {
+    _volume = value.clamp(0.0, 1.0);
+    if (_muted && _volume > 0) _muted = false;
+    controller?.setVolume(_muted ? 0 : _volume);
+    notifyListeners();
+  }
+
+  @override
+  void setMuted(bool value) {
+    _muted = value;
+    controller?.setVolume(_muted ? 0 : _volume);
     notifyListeners();
   }
 
   void bump() => notifyListeners();
 
+  @override
   void seekTo(Duration d) {
     controller?.seekTo(d);
     notifyListeners();
@@ -393,6 +521,7 @@ class PlayerSession extends ChangeNotifier {
     }
     await _savePosition();
     _saveTimer?.cancel();
+    _detachAdResume();
     await controller?.dispose();
     controller = null;
     item = null;
@@ -403,13 +532,32 @@ class PlayerSession extends ChangeNotifier {
     notifyListeners();
   }
 
-  void togglePlay() {
+  /// Resumes the video once the pre-roll ad overlay closes, so an ad never
+  /// leaves playback stuck on a paused frame.
+  void _resumeAfterAd() {
+    if (appState.showAd || !_pausedForAd) return;
+    _detachAdResume();
     final c = controller;
+    if (c != null && c.value.isInitialized && !c.value.isPlaying) {
+      c.play();
+      notifyListeners();
+    }
+  }
+
+  void _detachAdResume() {
+    if (!_pausedForAd) return;
+    _pausedForAd = false;
+    appState.removeListener(_resumeAfterAd);
+  }
+
+  @override
+  void togglePlay() {    final c = controller;
     if (c == null) return;
     c.value.isPlaying ? c.pause() : c.play();
     notifyListeners();
   }
 
+  @override
   Future<bool> seekBy(int seconds) async {
     final c = controller;
     if (c == null) return false;
@@ -456,6 +604,12 @@ class PlayerSession extends ChangeNotifier {
   /// Seeks, verifies the position actually moved, and restores the previous
   /// position when the stream cannot seek (otherwise some HLS streams restart
   /// from the beginning).
+  ///
+  /// Engines accept a seek immediately but report the new position only after
+  /// the decoder flushes, which can take seconds on HLS. The wait therefore
+  /// lasts up to 9 s while the player is buffering, and bails out early only
+  /// when playback clearly continues from the old position (the seek was
+  /// ignored) or the stream restarted from zero.
   Future<bool> safeSeek(Duration target) async {
     final c = controller;
     if (c == null || !c.value.isInitialized) return false;
@@ -466,14 +620,21 @@ class PlayerSession extends ChangeNotifier {
     } catch (_) {
       return false;
     }
-    for (var i = 0; i < 12; i++) {
-      await Future.delayed(const Duration(milliseconds: 100));
+    for (var i = 0; i < 60; i++) {
+      await Future.delayed(const Duration(milliseconds: 150));
       final pos = c.value.position;
       if ((pos - target).abs() < const Duration(seconds: 3)) return true;
       if (pos < const Duration(seconds: 2) && target > const Duration(seconds: 8)) {
         try {
           await c.seekTo(before);
         } catch (_) {}
+        return false;
+      }
+      if (!c.value.isBuffering &&
+          i >= 6 &&
+          pos > before &&
+          pos - before > const Duration(seconds: 3)) {
+        // Playback moved on from the old spot without jumping: ignored seek.
         return false;
       }
     }
@@ -483,8 +644,18 @@ class PlayerSession extends ChangeNotifier {
   @override
   void dispose() {
     _saveTimer?.cancel();
+    _detachAdResume();
     _savePosition();
     controller?.dispose();
     super.dispose();
   }
+}
+
+/// A [Listenable] that never fires, for when no engine controller exists.
+class _SilentListenable implements Listenable {
+  const _SilentListenable();
+  @override
+  void addListener(VoidCallback listener) {}
+  @override
+  void removeListener(VoidCallback listener) {}
 }

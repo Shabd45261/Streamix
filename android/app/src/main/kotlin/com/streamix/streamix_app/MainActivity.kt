@@ -11,9 +11,15 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
+    private var pipEnabled = false
+    private var pipAspect: Rational = Rational(16, 9)
+    private var channel: MethodChannel? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "streamix/system").setMethodCallHandler { call, result ->
+        val systemChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "streamix/system")
+        channel = systemChannel
+        systemChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "setVolume" -> {
                     val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -47,12 +53,30 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
                 }
+                "setPipEnabled" -> {
+                    // A map keeps the argument readable: {enabled, aspect}.
+                    val args = call.arguments as? Map<*, *>
+                    pipEnabled = args?.get("enabled") as? Boolean ?: false
+                    val aspect = args?.get("aspect") as? Double
+                    if (aspect != null) pipAspect = aspectToRational(aspect)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        // Android 12+: the system can enter PiP on the swipe home
+                        // gesture without waiting for onUserLeaveHint.
+                        setPictureInPictureParams(
+                            PictureInPictureParams.Builder()
+                                .setAspectRatio(pipAspect)
+                                .setAutoEnterEnabled(pipEnabled)
+                                .build()
+                        )
+                    }
+                    result.success(true)
+                }
                 "enterPip" -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         try {
                             enterPictureInPictureMode(
                                 PictureInPictureParams.Builder()
-                                    .setAspectRatio(Rational(16, 9))
+                                    .setAspectRatio(pipAspect)
                                     .build()
                             )
                             result.success(true)
@@ -79,5 +103,36 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    /// PiP accepts aspects between 0.42 and 2.39; clamp so a portrait short
+    /// and a very wide film both stay legal.
+    private fun aspectToRational(aspect: Double): Rational {
+        val safe = aspect.coerceIn(0.42, 2.39)
+        return Rational((safe * 1000).toInt(), 1000)
+    }
+
+    override fun onUserLeaveHint() {
+        if (pipEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
+            try {
+                enterPictureInPictureMode(
+                    PictureInPictureParams.Builder()
+                        .setAspectRatio(pipAspect)
+                        .build()
+                )
+            } catch (_: Exception) {
+                // Not allowed (e.g. no video surface yet): stay in the app.
+            }
+        }
+        super.onUserLeaveHint()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        // The player hides its controls in PiP; Flutter needs to know.
+        channel?.invokeMethod("pipModeChanged", isInPictureInPictureMode)
     }
 }

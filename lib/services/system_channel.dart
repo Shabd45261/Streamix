@@ -1,7 +1,30 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 class SystemChannel {
   static const _channel = MethodChannel('streamix/system');
+
+  static final ValueNotifier<bool> _pipMode = ValueNotifier<bool>(false);
+
+  /// True while Android is showing the activity in a picture-in-picture
+  /// window. The player hides its controls instead of cropping them.
+  static ValueListenable<bool> get pipMode {
+    _ensurePipHandler();
+    return _pipMode;
+  }
+
+  static bool _pipHandlerSet = false;
+
+  static void _ensurePipHandler() {
+    if (_pipHandlerSet) return;
+    _pipHandlerSet = true;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'pipModeChanged') {
+        _pipMode.value = call.arguments == true;
+      }
+      return null;
+    });
+  }
 
   static Future<void> setVolume(double value) async {
     try {
@@ -46,11 +69,26 @@ class SystemChannel {
     } catch (_) {}
   }
 
-  static Future<bool> enterPip() async {
+  static Future<bool> enterPip({double aspectRatio = 16 / 9}) async {
     try {
+      await setPipEnabled(false, aspectRatio: aspectRatio);
       return await _channel.invokeMethod<bool>('enterPip') ?? false;
     } catch (_) {
       return false;
     }
+  }
+
+  /// Lets Android enter PiP automatically when the user swipes home while the
+  /// player is open. [aspectRatio] keeps the PiP window shaped like the video.
+  static Future<void> setPipEnabled(
+    bool enabled, {
+    double aspectRatio = 16 / 9,
+  }) async {
+    try {
+      await _channel.invokeMethod('setPipEnabled', {
+        'enabled': enabled,
+        'aspect': aspectRatio,
+      });
+    } catch (_) {}
   }
 }

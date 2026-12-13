@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -14,21 +15,23 @@ import '../services/redgifs.dart';
 import '../services/youtube.dart';
 import '../services/youtube_account.dart';
 import '../services/youtube_auth.dart';
-import '../theme.dart';
-import '../widgets/common.dart';
+import '../design/tokens.dart';
+import '../profiles/profile_scope.dart';
+import '../widgets/common.dart' show EmptyState, HeroCarousel, SectionTitle, SkeletonHome;
 import '../widgets/media_actions.dart';
-import '../widgets/profile_switcher.dart';
+import '../widgets/primitives/app_message.dart';
+import '../widgets/primitives/app_sheet.dart';
+import '../widgets/primitives/cards.dart';
 import '../widgets/stream_picker.dart';
 import 'channel_screen.dart';
 import 'detail_screen.dart';
 import 'player_screen.dart';
-import 'youtube_signin_screen.dart';
+import 'shorts_screen.dart';
+import '../watch/watch_page.dart';
 
 class HomeScreen extends StatefulWidget {
-  final VoidCallback onOpenSettings;
-  final VoidCallback onOpenSearch;
   final VoidCallback onOpenShorts;
-  const HomeScreen({super.key, required this.onOpenSettings, required this.onOpenSearch, required this.onOpenShorts});
+  const HomeScreen({super.key, required this.onOpenShorts});
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
@@ -36,25 +39,58 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   final _scroll = ScrollController();
   bool loading = true;
-  bool collapsed = false;
   List<MediaItem> hero = [];
   List<_RowData> rows = [];
   List<ShortItem> shorts = [];
   String? error;
   int _loadGeneration = 0;
+  bool _warnedAboutExpired = false;
+  bool _lastSignedIn = false;
+  late final YoutubeAuth _auth;
 
   @override
   void initState() {
     super.initState();
-    _scroll.addListener(() {
-      final c = _scroll.offset > 40;
-      if (c != collapsed) setState(() => collapsed = c);
-    });
+    _auth = context.read<YoutubeAuth>();
+    _lastSignedIn = YoutubeAccount.available;
+    _auth.addListener(_onAuthChanged);
+    _load();
+  }
+
+  /// The account button lives in the shell header now, so the feed reloads
+  /// itself when sign-in state changes — but only for the profile whose
+  /// feed actually uses the account (see ProfileCapabilities).
+  void _onAuthChanged() {
+    if (!mounted || !ProfileScope.specOf(context).capabilities.usesYoutubeAccount) return;
+    final signedIn = YoutubeAccount.available;
+    if (_lastSignedIn && !signedIn) {
+      // Signing out must not leave the previous account's rows on screen.
+      setState(() {
+        hero = [];
+        rows = [];
+        shorts = [];
+        loading = true;
+      });
+    }
+    if (signedIn) _warnedAboutExpired = false;
+    if (signedIn && _auth.sessionExpired && !_warnedAboutExpired) {
+      _warnedAboutExpired = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        showAppMessage(
+          context,
+          'YouTube session expired. Sign in again to see your account feed.',
+          tone: AppMessageTone.error,
+        );
+      });
+    }
+    _lastSignedIn = signedIn;
     _load();
   }
 
   @override
   void dispose() {
+    _auth.removeListener(_onAuthChanged);
     _scroll.dispose();
     super.dispose();
   }
@@ -66,72 +102,73 @@ class _HomeScreenState extends State<HomeScreen> {
       error = null;
     });
     final app = context.read<AppState>();
-    final profile = app.profile;
+    final spec = ProfileScope.specOf(context);
     try {
-      if (profile == ProfileType.movies) {
-        final entries = CastleService.rows.entries.toList();
-        final lists = await Future.wait(entries.map((e) => CastleService.catalog(e.key)));
-        hero = lists.isNotEmpty ? lists.first.take(6).toList() : [];
-        final seen = hero.map((e) => e.id).toSet();
-        rows = [];
-        for (var i = 0; i < entries.length; i++) {
-          final filtered = lists[i].where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
-          seen.addAll(filtered.map((m) => m.id));
-          if (filtered.isNotEmpty) rows.add(_RowData(entries[i].value, filtered));
-        }
-        shorts = [];
-      } else if (profile == ProfileType.youtube) {
-        await _loadYoutube(app, generation);
-      } else {
-        // Shorts feed (FikFap, with RedGifs fallback).
-        var feed = await FikfapService.feed(amount: 50);
-        if (feed.isEmpty) feed = await RedgifsService.feed();
-        shorts = feed;
-        final shortsMedia = feed
-            .map((s) => MediaItem(
-                  id: s.id,
-                  title: s.title,
-                  poster: s.thumbnail,
-                  backdrop: s.thumbnail,
-                  type: 'short',
-                  subtitle: s.channelName,
-                  channelName: s.channelName,
-                  channelAvatar: s.channelAvatar,
-                  channelId: s.channelId,
-                  streamUrl: s.streamUrl,
-                  duration: s.views,
-                ))
-            .toList();
-        // Normal videos: PornHat (same primary source as the old Kotlin app).
-        final entries = PornHatService.rows.entries.take(6).toList();
-        final lists = await Future.wait(entries.map((e) => PornHatService.list(e.key)));
-        rows = [];
-        final seenNormal = <String>{};
-        for (var i = 0; i < entries.length; i++) {
-          final filtered = lists[i].where((m) => seenNormal.add(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
-          if (filtered.isNotEmpty) rows.add(_RowData(entries[i].value, filtered));
-        }
-        if (rows.isEmpty) rows = _chunk(shortsMedia, 10, ['New', 'Trending', 'Popular', 'More', 'For You']);
-        rows = await _rankRows('adult', rows);
-        // Hero: mix from across rows so it doesn't duplicate a single row.
-        final heroSeen = <String>{};
-        final heroMixed = <MediaItem>[];
-        for (final row in rows) {
-          for (final m in row.items) {
-            if (heroSeen.add(m.id)) {
-              heroMixed.add(m);
-              break;
+      switch (spec.contentSource) {
+        case ContentSource.catalog:
+          final entries = CastleService.rows.entries.toList();
+          final lists = await Future.wait(entries.map((e) => CastleService.catalog(e.key)));
+          hero = lists.isNotEmpty ? lists.first.take(6).toList() : [];
+          final seen = hero.map((e) => e.id).toSet();
+          rows = [];
+          for (var i = 0; i < entries.length; i++) {
+            final filtered = lists[i].where((m) => !seen.contains(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
+            seen.addAll(filtered.map((m) => m.id));
+            if (filtered.isNotEmpty) rows.add(_RowData(entries[i].value, filtered, entries[i].key));
+          }
+          shorts = [];
+        case ContentSource.youtube:
+          await _loadYoutube(app, generation);
+        case ContentSource.adult:
+          // Shorts feed (FikFap, with RedGifs fallback).
+          var feed = await FikfapService.feed(amount: 50);
+          if (feed.isEmpty) feed = await RedgifsService.feed();
+          shorts = feed;
+          final shortsMedia = feed
+              .map((s) => MediaItem(
+                    id: s.id,
+                    title: s.title,
+                    poster: s.thumbnail,
+                    backdrop: s.thumbnail,
+                    type: 'short',
+                    subtitle: s.channelName,
+                    channelName: s.channelName,
+                    channelAvatar: s.channelAvatar,
+                    channelId: s.channelId,
+                    streamUrl: s.streamUrl,
+                    duration: s.views,
+                  ))
+              .toList();
+          // Normal videos: PornHat (same primary source as the old Kotlin app).
+          final entries = PornHatService.rows.entries.take(6).toList();
+          final lists = await Future.wait(entries.map((e) => PornHatService.list(e.key)));
+          rows = [];
+          final seenNormal = <String>{};
+          for (var i = 0; i < entries.length; i++) {
+            final filtered = lists[i].where((m) => seenNormal.add(m.id) && !app.isHiddenItem(m.id) && !app.isHiddenChannel(m.channelId)).toList();
+            if (filtered.isNotEmpty) rows.add(_RowData(entries[i].value, filtered, entries[i].key));
+          }
+          if (rows.isEmpty) rows = _chunk(shortsMedia, 10, ['New', 'Trending', 'Popular', 'More', 'For You']);
+          rows = await _rankRows('adult', rows);
+          // Hero: mix from across rows so it doesn't duplicate a single row.
+          final heroSeen = <String>{};
+          final heroMixed = <MediaItem>[];
+          for (final row in rows) {
+            for (final m in row.items) {
+              if (heroSeen.add(m.id)) {
+                heroMixed.add(m);
+                break;
+              }
             }
           }
-        }
-        for (final row in rows) {
-          for (final m in row.items) {
-            if (heroSeen.add(m.id)) heroMixed.add(m);
+          for (final row in rows) {
+            for (final m in row.items) {
+              if (heroSeen.add(m.id)) heroMixed.add(m);
+              if (heroMixed.length >= 10) break;
+            }
             if (heroMixed.length >= 10) break;
           }
-          if (heroMixed.length >= 10) break;
-        }
-        hero = heroMixed.isNotEmpty ? heroMixed.take(8).toList() : (rows.isNotEmpty ? rows.first.items.take(8).toList() : shortsMedia.take(8).toList());
+          hero = heroMixed.isNotEmpty ? heroMixed.take(8).toList() : (rows.isNotEmpty ? rows.first.items.take(8).toList() : shortsMedia.take(8).toList());
       }
     } catch (e) {
       error = e.toString();
@@ -139,18 +176,25 @@ class _HomeScreenState extends State<HomeScreen> {
     if (mounted && generation == _loadGeneration) setState(() => loading = false);
   }
 
-  /// Loads YouTube progressively: the hero appears after the first search,
-  /// then each shelf is appended as soon as its query returns.
+  /// Loads YouTube progressively: cached hero, lanes and shorts paint first,
+  /// then each part is refreshed in place as soon as its query returns.
   Future<void> _loadYoutube(AppState app, int generation) async {
     // Show the last successful feed immediately, then refresh it.
     final cached = await _readYoutubeCache();
     if (cached != null && mounted && generation == _loadGeneration) {
       setState(() {
-        hero = cached.$1;
-        rows = cached.$2;
+        hero = cached.hero;
+        rows = cached.rows;
+        if (cached.shorts.isNotEmpty) shorts = cached.shorts;
         loading = false;
       });
     }
+    // Shorts load in parallel with the feed (they used to be the very last
+    // await, which is why the row appeared long after the rest).
+    final shortsFuture = YoutubeService.shortsFeed()
+        .timeout(const Duration(seconds: 20))
+        .then<List<ShortItem>>((value) => value)
+        .catchError((_) => <ShortItem>[]);
     final signedIn = YoutubeAccount.available;
     var trending = <MediaItem>[];
     var subscriptions = <MediaItem>[];
@@ -163,38 +207,55 @@ class _HomeScreenState extends State<HomeScreen> {
         trending = results[0];
         subscriptions = results[1];
       } catch (_) {}
+      // An empty answer on a signed-in request is either a failed fetch or an
+      // expired session. Verify before dropping what is already on screen; an
+      // expired result notifies this screen, which reloads with the fallback.
+      if (trending.isEmpty && subscriptions.isEmpty && !_auth.sessionExpired) {
+        await _auth.checkSession();
+      }
     }
-    if (trending.isEmpty) trending = await YoutubeService.trending();
+    // Signed in: the account feed is the only feed; the default one is only a
+    // fallback when the session is missing or expired, or when there is no
+    // cached feed to hold the page.
+    final hasCachedFeed = cached != null && (cached.hero.isNotEmpty || cached.rows.isNotEmpty);
+    if (trending.isEmpty && (!signedIn || _auth.sessionExpired || !hasCachedFeed)) {
+      try {
+        trending = await YoutubeService.trending();
+      } catch (_) {}
+    }
     if (!mounted || generation != _loadGeneration) return;
     final seen = <String>{};
     final heroItems = trending.take(8).toList();
     seen.addAll(heroItems.map((e) => e.id));
+    // Keep the cached lanes, hero and shorts on screen while the fresh data
+    // replaces them, so the page never blanks and reloads. An empty answer
+    // never wipes a feed that is already painted.
     setState(() {
-      hero = heroItems;
-      rows = [];
-      shorts = [];
+      if (heroItems.isNotEmpty) {
+        hero = heroItems;
+      } else if (hero.isEmpty && rows.isNotEmpty) {
+        hero = rows.first.items.take(8).toList();
+      }
       loading = false;
     });
 
     if (subscriptions.isNotEmpty) {
-      setState(() => rows = [_RowData('Subscriptions', subscriptions)]);
+      setState(() => rows = _replaceRow(rows, 'Subscriptions', subscriptions));
     }
 
     // Load in small batches to avoid freezing low-end/TV devices.
     final categories = <MapEntry<String, String>>[
       const MapEntry('Music', 'music videos'),
       const MapEntry('Gaming', 'gaming'),
-      const MapEntry('Tech', 'technology'),
       const MapEntry('Comedy', 'comedy'),
       const MapEntry('News', 'news today'),
-      const MapEntry('Sports', 'sports highlights'),
     ];
     for (var i = 0; signedIn ? false : i < categories.length; i += 2) {
       if (!mounted || generation != _loadGeneration) return;
       final batch = categories.skip(i).take(2).toList();
       final results = await Future.wait(batch.map((entry) async {
         try {
-          final list = await YoutubeService.search(entry.value).timeout(const Duration(seconds: 20));
+          final list = await YoutubeService.search(entry.value, withChannelAvatars: false).timeout(const Duration(seconds: 20));
           return MapEntry(entry.key, list);
         } catch (_) {
           return MapEntry(entry.key, const <MediaItem>[]);
@@ -211,29 +272,58 @@ class _HomeScreenState extends State<HomeScreen> {
         next.add(_RowData(r.key, filtered));
       }
       if (next.isNotEmpty) {
-        setState(() => rows = [...rows, ...next]);
+        setState(() {
+          var merged = rows;
+          for (final row in next) {
+            merged = _replaceRow(merged, row.title, row.items);
+          }
+          rows = merged;
+        });
       }
-      await Future<void>.delayed(const Duration(milliseconds: 120));
+      await Future<void>.delayed(const Duration(milliseconds: 400));
     }
 
     if (signedIn && trending.isNotEmpty) {
       if (!mounted || generation != _loadGeneration) return;
       final rest = trending.where((m) => !seen.contains(m.id)).toList();
-      setState(() => rows = [...rows, ..._chunk(rest, 12, ['Recommended', 'More for you', 'Because you watched'])]);
+      final chunks = _chunk(rest, 12, ['Recommended', 'More for you', 'Because you watched']);
+      setState(() {
+        var merged = rows;
+        for (final row in chunks) {
+          merged = _replaceRow(merged, row.title, row.items);
+        }
+        rows = merged;
+      });
     }
 
-    try {
-      final shortsList = await YoutubeService.shortsFeed().timeout(const Duration(seconds: 20));
-      if (!mounted || generation != _loadGeneration) return;
-      if (shortsList.isNotEmpty) setState(() => shorts = shortsList.take(10).toList());
-    } catch (_) {}
+    // Persist after the first successful parts so a failure later in the load
+    // (shorts, ranking) cannot throw the refreshed feed away.
+    if (hero.isNotEmpty || rows.isNotEmpty) {
+      unawaited(_saveYoutubeCache(hero, rows, shorts));
+    }
 
+    final shortsList = await shortsFuture;
     if (!mounted || generation != _loadGeneration) return;
+    if (shortsList.isNotEmpty) setState(() => shorts = shortsList.take(10).toList());
+
     final ranked = await _rankRows('youtube', rows);
     if (mounted && generation == _loadGeneration) {
       setState(() => rows = ranked);
-      _saveYoutubeCache(hero, ranked);
+      _saveYoutubeCache(hero, ranked, shorts);
     }
+  }
+
+  /// Replaces a lane by title in place, or prepends it when it is new, so a
+  /// refresh updates lanes instead of duplicating them.
+  List<_RowData> _replaceRow(List<_RowData> input, String title, List<MediaItem> items) {
+    final out = [...input];
+    final i = out.indexWhere((r) => r.title == title);
+    if (i >= 0) {
+      out[i] = _RowData(title, items, out[i].source);
+    } else {
+      out.insert(0, _RowData(title, items));
+    }
+    return out;
   }
 
   Map<String, dynamic> _mediaJson(MediaItem m) => {
@@ -255,31 +345,64 @@ class _HomeScreenState extends State<HomeScreen> {
         duration: j['duration'] as String? ?? '',
       );
 
-  Future<(List<MediaItem>, List<_RowData>)?> _readYoutubeCache() async {
+  Future<_YoutubeCache?> _readYoutubeCache() async {
     try {
       final sp = await SharedPreferences.getInstance();
       final raw = sp.getString('yt_home_cache');
       if (raw == null || raw.isEmpty) return null;
       final data = jsonDecode(raw) as Map<String, dynamic>;
+      final savedAt = DateTime.tryParse(data['savedAt'] as String? ?? '');
+      // Very old feeds are dropped: rows and hero art point at content that
+      // has likely rolled over. Anything else stays until a refresh succeeds.
+      if (savedAt != null && DateTime.now().difference(savedAt).inDays > 30) return null;
       final hero = (data['hero'] as List? ?? const []).map((e) => _mediaFromJson(e as Map<String, dynamic>)).toList();
       final rows = (data['rows'] as List? ?? const []).map((e) {
         final m = e as Map<String, dynamic>;
         return _RowData(m['title'] as String? ?? '', (m['items'] as List? ?? const []).map((x) => _mediaFromJson(x as Map<String, dynamic>)).toList());
       }).toList();
-      if (hero.isEmpty && rows.isEmpty) return null;
-      return (hero, rows);
+      final shorts = (data['shorts'] as List? ?? const []).map((e) => _shortFromJson(e as Map<String, dynamic>)).toList();
+      if (hero.isEmpty && rows.isEmpty && shorts.isEmpty) return null;
+      return _YoutubeCache(hero, rows, shorts, savedAt);
     } catch (_) {
       return null;
     }
   }
 
-  Future<void> _saveYoutubeCache(List<MediaItem> heroItems, List<_RowData> rowItems) async {
-    if (heroItems.isEmpty && rowItems.isEmpty) return;
+  /// Shorts metadata for the cache. The stream URL is deliberately dropped:
+  /// googlevideo links expire, and the player re-resolves them when opened.
+  Map<String, dynamic> _shortJson(ShortItem s) => {
+        'id': s.id,
+        'title': s.title,
+        'thumbnail': s.thumbnail,
+        'channel': s.channelName,
+        'channelAvatar': s.channelAvatar,
+        'channelId': s.channelId,
+        'views': s.views,
+        'likes': s.likes,
+        'comments': s.comments,
+      };
+
+  ShortItem _shortFromJson(Map<String, dynamic> j) => ShortItem(
+        id: j['id'] as String? ?? '',
+        title: j['title'] as String? ?? '',
+        thumbnail: j['thumbnail'] as String? ?? '',
+        channelName: j['channel'] as String? ?? '',
+        channelAvatar: j['channelAvatar'] as String? ?? '',
+        channelId: j['channelId'] as String? ?? '',
+        views: j['views'] as String? ?? '',
+        likes: j['likes'] as String? ?? '',
+        comments: j['comments'] as String? ?? '',
+      );
+
+  Future<void> _saveYoutubeCache(List<MediaItem> heroItems, List<_RowData> rowItems, List<ShortItem> shortsItems) async {
+    if (heroItems.isEmpty && rowItems.isEmpty && shortsItems.isEmpty) return;
     try {
       final sp = await SharedPreferences.getInstance();
       await sp.setString('yt_home_cache', jsonEncode({
+        'savedAt': DateTime.now().toIso8601String(),
         'hero': heroItems.map(_mediaJson).toList(),
         'rows': [for (final r in rowItems.take(8)) {'title': r.title, 'items': r.items.take(20).map(_mediaJson).toList()}],
+        'shorts': shortsItems.take(10).map(_shortJson).toList(),
       }));
     } catch (_) {}
   }
@@ -310,22 +433,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final profile = context.watch<AppState>().profile;
+    final spec = ProfileScope.of(context);
     return RefreshIndicator(
       onRefresh: _load,
       child: SafeArea(
         bottom: false,
         child: ListView(
           controller: _scroll,
-          padding: const EdgeInsets.only(bottom: 120),
+          padding: const EdgeInsets.only(top: 4, bottom: 120),
           children: [
-            _header(profile),
             if (loading) const SkeletonHome()
             else if (error != null)
               EmptyState(message: 'Could not load content.\n$error', onRetry: _load)
             else ...[
-              if (hero.isNotEmpty) HeroCarousel(items: hero, onTap: _openMedia, onPlay: _openMedia),
-              if (profile == ProfileType.movies) ..._moviesLayout(profile) else ..._feedLayout(profile),
+              if (hero.isNotEmpty) HeroCarousel(items: hero, style: spec.heroStyle, onTap: _openMedia, onPlay: _openMedia),
+              ..._lanes(spec),
               if (hero.isEmpty && rows.isEmpty) EmptyState(message: 'Nothing loaded. Pull to refresh.', onRetry: _load),
             ],
           ],
@@ -334,139 +456,163 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _youtubeAccountButton() {
-    final auth = context.watch<YoutubeAuth>();
-    return IconButton(
-      tooltip: auth.signedIn ? 'YouTube account' : 'Sign in to YouTube',
-      icon: Icon(auth.signedIn ? Icons.account_circle_rounded : Icons.account_circle_outlined),
-      onPressed: () async {
-        if (!auth.signedIn) {
-          await Navigator.of(context).push(MaterialPageRoute(builder: (_) => const YoutubeSignInScreen()));
-        } else {
-          await showModalBottomSheet<void>(
-            context: context,
-            builder: (sheetContext) => SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(24, 8, 24, 24),
-                child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  const Icon(Icons.account_circle_rounded, size: 56),
-                  const SizedBox(height: 8),
-                  const Text('Signed in to YouTube', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
-                  const SizedBox(height: 4),
-                  const Text('Recommendations, subscriptions and history use your account.', textAlign: TextAlign.center, style: TextStyle(color: AppColors.muted, fontSize: 12.5)),
-                  const SizedBox(height: 16),
-                  FilledButton.tonalIcon(
-                    onPressed: () async {
-                      Navigator.of(sheetContext).pop();
-                      await auth.signOut();
-                    },
-                    icon: const Icon(Icons.logout_rounded),
-                    label: const Text('Sign out'),
-                  ),
-                ]),
-              ),
-            ),
-          );
-        }
-        if (mounted) _load();
-      },
-    );
-  }
+  // ------------------------------------------------------------ spec lanes
 
-  Widget _header(ProfileType profile) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-      child: Row(children: [
-        const ProfileSwitcher(),
-        const SizedBox(width: 10),
-        Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          AnimatedSize(
-            duration: const Duration(milliseconds: 220),
-            child: collapsed
-                ? const SizedBox.shrink()
-                : const Text('STREAMIX', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, letterSpacing: 2)),
-          ),
-          Row(children: [
-            Icon(
-              switch (profile) {
-                ProfileType.movies => Icons.movie_creation_outlined,
-                ProfileType.adult => Icons.local_fire_department_outlined,
-                ProfileType.youtube => Icons.smart_display_outlined,
-              },
-              size: 12,
-              color: AppColors.muted,
-            ),
-            const SizedBox(width: 4),
-            Text(profile.label, style: const TextStyle(fontSize: 10.5, color: AppColors.muted, letterSpacing: .4)),
-          ]),
-        ]),
-        const Spacer(),
-        if (profile == ProfileType.youtube) _youtubeAccountButton(),
-        IconButton(tooltip: 'Shorts', icon: const Icon(Icons.slideshow_rounded), onPressed: widget.onOpenShorts),
-        IconButton(icon: const Icon(Icons.search_rounded), onPressed: widget.onOpenSearch),
-      ]),
-    );
-  }
-
-  List<Widget> _moviesLayout(ProfileType profile) {
-    final w = <Widget>[];
-    for (final row in rows) {
-      w.add(SectionTitle(row.title, action: 'See all', onAction: () => _openRow(row)));
-      w.add(_videoRow(row.items, posterCards: true));
-    }
-    return w;
-  }
-
-  List<Widget> _feedLayout(ProfileType profile) {
-    final w = <Widget>[];
+  /// The lanes the spec declares for this profile, plus every row the spec
+  /// does not know about (nothing is dropped), each with the spec's card
+  /// style. The shorts lane appears where the spec says so.
+  List<Widget> _lanes(ProfileSpec spec) {
+    final w = <Widget>[..._progressLane(spec)];
     var rowCount = 0;
+    var shortsShown = false;
     for (final row in rows) {
       w.add(SectionTitle(row.title, action: 'See all', onAction: () => _openRow(row)));
-      w.add(_videoRow(row.items));
+      w.add(_lane(row.items, style: _styleFor(spec, row)));
       rowCount++;
-      if (rowCount % 2 == 0 && shorts.isNotEmpty) {
+      if (rowCount % 2 == 0 && _showsShorts(spec)) {
         w.add(SectionTitle('Shorts', action: 'Open', onAction: _openShorts));
-        w.add(_shortsRow());
+        w.add(_shortsRow(spec));
+        shortsShown = true;
       }
     }
-    if (shorts.isNotEmpty && rows.length < 3) {
+    // With two lanes the loop already showed shorts once; never twice.
+    if (!shortsShown && rows.length < 3 && _showsShorts(spec)) {
       w.add(SectionTitle('Shorts', action: 'Open', onAction: _openShorts));
-      w.add(_shortsRow());
+      w.add(_shortsRow(spec));
     }
     return w;
   }
 
-  Widget _videoRow(List<MediaItem> items, {bool posterCards = false}) {
-    return SizedBox(
-      height: posterCards ? 260 : 200,
-      child: ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        scrollDirection: Axis.horizontal,
-        itemCount: items.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 12),
-        itemBuilder: (_, i) => VideoCard(
-          item: items[i],
-          width: posterCards ? 130 : 250,
-          onTap: () => _openMedia(items[i]),
-          onChannelTap: items[i].channelId.isNotEmpty ? () => _openChannel(items[i]) : null,
-          onLongPress: () async {
-            final changed = await showMediaActions(context, items[i], source: 'home');
-            if (changed && mounted) _load();
+  /// Continue Watching: the collection whose source is `progress`.
+  List<Widget> _progressLane(ProfileSpec spec) {
+    CollectionSpec? declared;
+    for (final c in spec.homeCollections) {
+      if (c.source == 'progress') {
+        declared = c;
+        break;
+      }
+    }
+    if (declared == null) return const [];
+    final entries = context.read<AppState>().progress.where((e) => !e.finished).take(declared.limit).toList();
+    if (entries.isEmpty) return const [];
+    return [
+      SectionTitle(declared.title),
+      SizedBox(
+        height: 216,
+        child: ListView.separated(
+          padding: const EdgeInsets.symmetric(horizontal: Space.page),
+          scrollDirection: Axis.horizontal,
+          itemCount: entries.length,
+          separatorBuilder: (_, _) => const SizedBox(width: Space.m),
+          itemBuilder: (_, i) {
+            final e = entries[i];
+            final media = e.toMedia();
+            return ContinueCard(
+              item: media,
+              progress: e.fraction,
+              width: 250,
+              onTap: () => _openProgress(e),
+              onLongPress: () async {
+                final changed = await showMediaActions(context, media, source: 'home');
+                if (changed && mounted) _load();
+              },
+            );
           },
         ),
+      ),
+    ];
+  }
+
+  /// The card style the spec gives a row; rows the spec does not declare
+  /// follow their content, so catalog rows keep posters and feeds get video
+  /// cards without any `profile ==` branch.
+  CardStyle _styleFor(ProfileSpec spec, _RowData row) {
+    for (final c in spec.homeCollections) {
+      if (c.source.isNotEmpty && c.source == row.source) return c.cardStyle;
+      if (c.title == row.title) return c.cardStyle;
+    }
+    return row.items.isNotEmpty && row.items.first.isMovieLike ? CardStyle.poster : CardStyle.video;
+  }
+
+  /// Shorts only exist on profiles whose spec declares a shorts collection
+  /// (Adult and YouTube do, Movies does not).
+  bool _showsShorts(ProfileSpec spec) => shorts.isNotEmpty && _shortsCollection(spec) != null;
+
+  CollectionSpec? _shortsCollection(ProfileSpec spec) {
+    for (final c in spec.homeCollections) {
+      if (c.cardStyle == CardStyle.short) return c;
+    }
+    return null;
+  }
+
+  /// One horizontal lane of the profile's card style.
+  Widget _lane(List<MediaItem> items, {required CardStyle style}) {
+    final poster = style == CardStyle.poster;
+    return SizedBox(
+      height: poster ? 250 : 212,
+      child: ListView.separated(
+        padding: const EdgeInsets.symmetric(horizontal: Space.page),
+        scrollDirection: Axis.horizontal,
+        itemCount: items.length,
+        separatorBuilder: (_, _) => const SizedBox(width: Space.m),
+        itemBuilder: (_, i) {
+          final item = items[i];
+          if (poster) {
+            return PosterCard(
+              item: item,
+              width: 130,
+              onTap: () => _openMedia(item),
+              onLongPress: () async {
+                final changed = await showMediaActions(context, item, source: 'home');
+                if (changed && mounted) _load();
+              },
+            );
+          }
+          return VideoCard(
+            item: item,
+            width: 250,
+            onTap: () => _openMedia(item),
+            onChannelTap: item.channelId.isNotEmpty ? () => _openChannel(item) : null,
+            onLongPress: () async {
+              final changed = await showMediaActions(context, item, source: 'home');
+              if (changed && mounted) _load();
+            },
+          );
+        },
       ),
     );
   }
 
-  Widget _shortsRow() {
+  Widget _shortsRow(ProfileSpec spec) {
+    final items = shorts.take(_shortsCollection(spec)?.limit ?? 10).toList();
     return SizedBox(
-      height: 220,
+      height: 244,
       child: ListView.separated(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
+        padding: const EdgeInsets.symmetric(horizontal: Space.page),
         scrollDirection: Axis.horizontal,
-        itemCount: shorts.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 10),
-        itemBuilder: (_, i) => ShortCard(item: shorts[i], onTap: _openShorts, showViews: true),
+        itemCount: items.length,
+        separatorBuilder: (_, _) => const SizedBox(width: Space.m),
+        itemBuilder: (_, i) => ShortCard(item: items[i], width: 130, onTap: () => _openShortAt(spec, i), showViews: true),
+      ),
+    );
+  }
+
+  /// Tapping a short opens the tapped item. Profiles with a Shorts tab go to
+  /// that tab; profiles without one (Adult) push the player directly with the
+  /// lane seeded, so the item that was tapped is the one that plays.
+  void _openShortAt(ProfileSpec spec, int index) {
+    if (spec.showsShortsTab) {
+      _openShorts();
+      return;
+    }
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ShortsScreen(
+          contextType: spec.shortsContext ?? 'youtube',
+          seedItems: shorts,
+          initialIndex: index,
+        ),
       ),
     );
   }
@@ -476,6 +622,32 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openShorts() => widget.onOpenShorts();
+
+  /// Resumes a Continue Watching entry where it stopped.
+  Future<void> _openProgress(WatchEntry e) async {
+    final item = e.toMedia();
+    final startAt = Duration(milliseconds: e.positionMs);
+    if (!item.isMovieLike) {
+      await _openMedia(item, startAt: startAt);
+      return;
+    }
+    final episode = e.season > 0
+        ? EpisodeItem(id: '${e.id}:${e.season}:${e.episode}', title: e.episodeTitle, season: e.season, episode: e.episode)
+        : null;
+    final nav = Navigator.of(context);
+    final session = context.read<PlayerSession>();
+    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
+    final streams = await CastleService.streams(item, episode: episode);
+    if (!mounted) return;
+    nav.pop();
+    if (streams.isEmpty) {
+      nav.push(MaterialPageRoute(builder: (_) => DetailScreen(item: item)));
+      return;
+    }
+    await session.open(item, streams.first.url, headers: streams.first.headers, qualities: streams, episode: episode, startAt: startAt);
+    if (!mounted) return;
+    nav.push(MaterialPageRoute(builder: (_) => PlayerScreen(series: item.type == 'series' ? item : null, currentEpisode: episode)));
+  }
 
   void _openChannel(MediaItem m) {
     Navigator.push(
@@ -491,20 +663,18 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _openAdultVideo(MediaItem m) async {
+  Future<void> _openAdultVideo(MediaItem m, {Duration? startAt}) async {
     showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
     final streams = await PornHatService.streams(m.id);
     if (context.mounted) Navigator.pop(context);
     if (streams.isEmpty) {
-      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No playable stream found for this video.')));
+      if (context.mounted) showAppMessage(context, 'No playable stream found for this video.', tone: AppMessageTone.error);
       return;
     }
     if (!context.mounted) return;
     StreamOption? picked;
-    await showModalBottomSheet(
-      context: context,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+    await showAppSheet(
+      context,
       builder: (ctx) => StreamPickerSheet(
         title: 'Select stream',
         direct: streams,
@@ -516,17 +686,24 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (picked == null || !context.mounted) return;
     final choice = picked!;
-    await context.read<PlayerSession>().open(m, choice.url, headers: choice.headers, qualities: streams);
+    await context.read<PlayerSession>().open(m, choice.url, headers: choice.headers, qualities: streams, startAt: startAt);
     if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 
-  Future<void> _openMedia(MediaItem m) async {
+  Future<void> _openMedia(MediaItem m, {Duration? startAt}) async {
     if (m.isMovieLike) {
       Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: m)));
       return;
     }
     if (m.type == 'adult') {
-      await _openAdultVideo(m);
+      await _openAdultVideo(m, startAt: startAt);
+      return;
+    }
+    // YouTube items open the Watch page (player + information + related);
+    // the other profiles keep their existing detail/player routes until the
+    // Watch page grows their sections.
+    if (ProfileScope.specOf(context).contentSource == ContentSource.youtube) {
+      Navigator.push(context, MaterialPageRoute(builder: (_) => WatchPage(item: m)));
       return;
     }
     showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
@@ -538,14 +715,14 @@ class _HomeScreenState extends State<HomeScreen> {
     }
     if (context.mounted) Navigator.pop(context);
     if (url.isEmpty) {
-      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('No playable stream found.')));
+      if (context.mounted) showAppMessage(context, 'No playable stream found.', tone: AppMessageTone.error);
       return;
     }
     if (!context.mounted) return;
     final headers = url.contains('fikfap') || m.type == 'adult'
         ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
         : <String, String>{};
-    await context.read<PlayerSession>().open(m, url, headers: headers, qualities: options);
+    await context.read<PlayerSession>().open(m, url, headers: headers, qualities: options, startAt: startAt);
     if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 }
@@ -553,7 +730,20 @@ class _HomeScreenState extends State<HomeScreen> {
 class _RowData {
   final String title;
   final List<MediaItem> items;
-  _RowData(this.title, this.items);
+
+  /// The data-layer key this row was fetched with (a catalog path, an
+  /// account shelf, …) so the spec can match it to a [CollectionSpec].
+  final String source;
+  _RowData(this.title, this.items, [this.source = '']);
+}
+
+/// A previously saved YouTube home feed plus the moment it was written.
+class _YoutubeCache {
+  final List<MediaItem> hero;
+  final List<_RowData> rows;
+  final List<ShortItem> shorts;
+  final DateTime? savedAt;
+  const _YoutubeCache(this.hero, this.rows, this.shorts, this.savedAt);
 }
 
 class _RowListScreen extends StatelessWidget {

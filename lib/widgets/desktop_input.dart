@@ -4,6 +4,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../desktop/desktop_window.dart';
+
 /// Desktop/touch input layer:
 /// - keyboard shortcuts (tabs, profile, search, help, back)
 /// - mouse back/forward buttons and right-drag tab switching
@@ -21,6 +23,15 @@ class DesktopInput extends StatefulWidget {
   final VoidCallback onHome;
   final VoidCallback? onTwoFingerTap;
 
+  /// Alt+1…9 jump straight to a tab by index.
+  final ValueChanged<int>? onTabIndex;
+
+  /// Media keys on remotes and keyboards. The player route handles them
+  /// itself; these fire when no player screen owns focus (mini player).
+  final VoidCallback? onMediaPlay;
+  final VoidCallback? onMediaPause;
+  final VoidCallback? onMediaPlayPause;
+
   const DesktopInput({
     super.key,
     required this.child,
@@ -31,6 +42,10 @@ class DesktopInput extends StatefulWidget {
     required this.onSearch,
     required this.onHome,
     this.onTwoFingerTap,
+    this.onTabIndex,
+    this.onMediaPlay,
+    this.onMediaPause,
+    this.onMediaPlayPause,
   });
 
   @override
@@ -74,7 +89,8 @@ class _DesktopInputState extends State<DesktopInput> {
   }
 
   void _onPointerMove(PointerMoveEvent event) {
-    if (_touches.containsKey(event.pointer)) _touches[event.pointer] = event.position;
+    if (_touches.containsKey(event.pointer))
+      _touches[event.pointer] = event.position;
   }
 
   void _onPointerUp(PointerUpEvent event) {
@@ -137,41 +153,118 @@ class _DesktopInputState extends State<DesktopInput> {
       builder: (ctx) => AlertDialog(
         title: const Text('Keyboard & gestures'),
         content: const SingleChildScrollView(
-          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text('Keyboard', style: TextStyle(fontWeight: FontWeight.w800)),
-            SizedBox(height: 4),
-            Text('Ctrl + Tab / Ctrl + Right  -  next tab'),
-            Text('Ctrl + Shift + Tab / Ctrl + Left  -  previous tab'),
-            Text('Ctrl + P  -  switch profile'),
-            Text('Ctrl + F  -  search'),
-            Text('F1  -  this help'),
-            Text('Esc  -  back / close'),
-            SizedBox(height: 12),
-            Text('Mouse', style: TextStyle(fontWeight: FontWeight.w800)),
-            SizedBox(height: 4),
-            Text('Wheel  -  scroll'),
-            Text('Drag  -  scroll horizontal shelves and the pager'),
-            Text('Back / Forward buttons  -  back / forward'),
-            Text('Right-drag left or right  -  switch tab'),
-            SizedBox(height: 12),
-            Text('Touch', style: TextStyle(fontWeight: FontWeight.w800)),
-            SizedBox(height: 4),
-            Text('2 fingers  -  scroll / pan (native)'),
-            Text('2-finger tap  -  play / pause'),
-            Text('3-finger swipe left/right  -  switch tab'),
-            Text('3-finger swipe up/down  -  switch profile'),
-            SizedBox(height: 8),
-            Text('In the player: Space play/pause, arrows seek and volume, F resize, S player menu, P picture-in-picture, Esc close.', style: TextStyle(fontSize: 12)),
-            Text('In shorts: Space play/pause, Up/Down next/previous, L like, D dislike, Esc close.', style: TextStyle(fontSize: 12)),
-          ]),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Keyboard', style: TextStyle(fontWeight: FontWeight.w800)),
+              SizedBox(height: 4),
+              Text('Ctrl + Tab / Ctrl + Right  -  next tab'),
+              Text('Ctrl + Shift + Tab / Ctrl + Left  -  previous tab'),
+              Text('Alt + 1…9  -  jump to a tab'),
+              Text('Ctrl + P  -  switch profile'),
+              Text('Ctrl + F  -  search'),
+              Text('F1  -  this help'),
+              Text('F11  -  full screen'),
+              Text('Esc  -  back / close'),
+              SizedBox(height: 12),
+              Text('Mouse', style: TextStyle(fontWeight: FontWeight.w800)),
+              SizedBox(height: 4),
+              Text('Wheel  -  scroll'),
+              Text('Drag  -  scroll horizontal shelves and the pager'),
+              Text('Back / Forward buttons  -  back / forward'),
+              Text('Right-drag left or right  -  switch tab'),
+              SizedBox(height: 12),
+              Text('Touch', style: TextStyle(fontWeight: FontWeight.w800)),
+              SizedBox(height: 4),
+              Text('2 fingers  -  scroll / pan (native)'),
+              Text('2-finger tap  -  play / pause'),
+              Text('3-finger swipe left/right  -  switch tab'),
+              Text('3-finger swipe up/down  -  switch profile'),
+              SizedBox(height: 8),
+              Text(
+                'In the player: Space play/pause, arrows seek and volume, F resize, S player menu, P picture-in-picture, Esc close.',
+                style: TextStyle(fontSize: 12),
+              ),
+              Text(
+                'In shorts: Space play/pause, Up/Down next/previous, L like, D dislike, Esc close.',
+                style: TextStyle(fontSize: 12),
+              ),
+            ],
+          ),
         ),
-        actions: [TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Got it'))],
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Got it'),
+          ),
+        ],
       ),
     );
   }
 
+  Map<ShortcutActivator, VoidCallback> _bindings(
+    List<LogicalKeyboardKey> altDigits,
+  ) {
+    final bindings = <ShortcutActivator, VoidCallback>{
+      const SingleActivator(LogicalKeyboardKey.tab, control: true):
+          widget.onNextTab,
+      const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true):
+          widget.onPrevTab,
+      const SingleActivator(LogicalKeyboardKey.arrowRight, control: true):
+          widget.onNextTab,
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, control: true):
+          widget.onPrevTab,
+      const SingleActivator(LogicalKeyboardKey.keyP, control: true):
+          widget.onNextProfile,
+      const SingleActivator(
+        LogicalKeyboardKey.keyP,
+        control: true,
+        shift: true,
+      ): widget.onPrevProfile,
+      const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+          widget.onSearch,
+      const SingleActivator(LogicalKeyboardKey.f1): _showHelp,
+      const SingleActivator(LogicalKeyboardKey.f11):
+          DesktopWindow.toggleFullScreen,
+      for (var i = 0; i < altDigits.length; i++)
+        SingleActivator(altDigits[i], alt: true): () =>
+            widget.onTabIndex?.call(i),
+      const SingleActivator(LogicalKeyboardKey.escape): () =>
+          Navigator.of(context).maybePop(),
+    };
+    // Media keys: a remote's play/pause and a keyboard's transport controls
+    // drive the mini player when no player route is open.
+    final play = widget.onMediaPlay;
+    final pause = widget.onMediaPause;
+    final toggle = widget.onMediaPlayPause;
+    if (toggle != null) {
+      bindings[const SingleActivator(LogicalKeyboardKey.mediaPlayPause)] =
+          toggle;
+    }
+    if (play != null) {
+      bindings[const SingleActivator(LogicalKeyboardKey.mediaPlay)] = play;
+    }
+    if (pause != null) {
+      bindings[const SingleActivator(LogicalKeyboardKey.mediaPause)] = pause;
+      bindings[const SingleActivator(LogicalKeyboardKey.mediaStop)] = pause;
+    }
+    return bindings;
+  }
+
   @override
   Widget build(BuildContext context) {
+    const altDigits = [
+      LogicalKeyboardKey.digit1,
+      LogicalKeyboardKey.digit2,
+      LogicalKeyboardKey.digit3,
+      LogicalKeyboardKey.digit4,
+      LogicalKeyboardKey.digit5,
+      LogicalKeyboardKey.digit6,
+      LogicalKeyboardKey.digit7,
+      LogicalKeyboardKey.digit8,
+      LogicalKeyboardKey.digit9,
+    ];
     return Listener(
       onPointerDown: _onPointerDown,
       onPointerMove: _onPointerMove,
@@ -180,17 +273,7 @@ class _DesktopInputState extends State<DesktopInput> {
       child: Focus(
         autofocus: true,
         child: CallbackShortcuts(
-          bindings: {
-            const SingleActivator(LogicalKeyboardKey.tab, control: true): widget.onNextTab,
-            const SingleActivator(LogicalKeyboardKey.tab, control: true, shift: true): widget.onPrevTab,
-            const SingleActivator(LogicalKeyboardKey.arrowRight, control: true): widget.onNextTab,
-            const SingleActivator(LogicalKeyboardKey.arrowLeft, control: true): widget.onPrevTab,
-            const SingleActivator(LogicalKeyboardKey.keyP, control: true): widget.onNextProfile,
-            const SingleActivator(LogicalKeyboardKey.keyP, control: true, shift: true): widget.onPrevProfile,
-            const SingleActivator(LogicalKeyboardKey.keyF, control: true): widget.onSearch,
-            const SingleActivator(LogicalKeyboardKey.f1): _showHelp,
-            const SingleActivator(LogicalKeyboardKey.escape): () => Navigator.of(context).maybePop(),
-          },
+          bindings: _bindings(altDigits),
           child: widget.child,
         ),
       ),

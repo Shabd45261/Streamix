@@ -8,20 +8,20 @@ import '../player_session.dart';
 import '../screens/channel_screen.dart';
 import '../screens/detail_screen.dart';
 import '../screens/player_screen.dart';
+import '../watch/watch_page.dart';
 import '../services/castle.dart';
 import '../services/pornhat.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
 import 'common.dart';
+import 'primitives/app_message.dart';
+import 'primitives/app_sheet.dart';
 
 /// Opens the long-press action sheet. Returns true when something changed
 /// (so the caller can refresh its list).
 Future<bool> showMediaActions(BuildContext context, MediaItem item, {required String source}) async {
-  final changed = await showModalBottomSheet<bool>(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: AppColors.surface,
-    shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+  final changed = await showAppSheet<bool>(
+    context,
     builder: (_) => MediaActionsSheet(item: item, source: source, hostContext: context),
   );
   return changed ?? false;
@@ -43,7 +43,7 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
   MediaItem get item => widget.item;
 
   void _snack(String message) {
-    ScaffoldMessenger.of(widget.hostContext).showSnackBar(SnackBar(content: Text(message)));
+    showAppMessage(widget.hostContext, message);
   }
 
   String get _shareLink {
@@ -119,7 +119,13 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
       return;
     }
     await session.open(item, url, headers: headers, qualities: qualities, episode: playedEpisode);
-    if (host.mounted) nav.push(MaterialPageRoute(builder: (_) => PlayerScreen(series: item.type == 'series' ? item : null, currentEpisode: playedEpisode)));
+    if (host.mounted) {
+      nav.push(MaterialPageRoute(
+        builder: (_) => item.type == 'youtube'
+            ? WatchPage(item: item)
+            : PlayerScreen(series: item.type == 'series' ? item : null, currentEpisode: playedEpisode),
+      ));
+    }
   }
 
   Future<void> _playNextEpisode() async {

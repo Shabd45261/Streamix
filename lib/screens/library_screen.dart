@@ -7,18 +7,23 @@ import 'package:provider/provider.dart';
 import '../app_state.dart';
 import '../models.dart';
 import '../player_session.dart';
+import '../profiles/profile_scope.dart';
 import '../services/castle.dart';
 import '../services/pornhat.dart';
 import '../services/youtube.dart';
+import '../design/tokens.dart';
 import '../theme.dart';
+import '../utils/format.dart';
+import '../watch/watch_page.dart';
 import '../widgets/common.dart';
 import '../widgets/media_actions.dart';
-import '../widgets/profile_switcher.dart';
+import '../widgets/primitives/app_message.dart';
+import '../widgets/primitives/app_sheet.dart';
 import 'detail_screen.dart';
 import 'player_screen.dart';
 import 'shorts_screen.dart';
 
-enum _LibTab { continueWatching, watchlist, liked, history, downloads }
+enum _LibTab { continueWatching, watchlist, liked, history }
 
 enum _Sort { recent, az, movies, series }
 
@@ -37,7 +42,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   bool _blurAdult = true;
 
   void _snack(String message) {
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    showAppMessage(context, message);
   }
 
   Future<T?> _withLoading<T>(Future<T?> Function() task) async {
@@ -53,6 +58,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _playMedia(MediaItem item, {Duration? startAt, EpisodeItem? episode}) async {
     final session = context.read<PlayerSession>();
     final nav = Navigator.of(context);
+    if (item.type == 'youtube') {
+      // The Watch page owns YouTube playback (and reattaches to a running session).
+      nav.push(MaterialPageRoute(builder: (_) => WatchPage(item: item)));
+      return;
+    }
     if (item.isMovieLike) {
       final streams = await _withLoading(() => CastleService.streams(item, episode: episode));
       if (!mounted) return;
@@ -120,7 +130,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       context,
       MaterialPageRoute(
         builder: (_) => ShortsScreen(
-          contextType: context.read<AppState>().profile == ProfileType.adult ? 'adult' : 'youtube',
+          contextType: ProfileScope.specOf(context).shortsContext ?? 'youtube',
           seedItems: shorts,
           initialIndex: index < 0 ? 0 : index,
         ),
@@ -185,12 +195,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Future<void> _historyMenu(HistoryEntry h) async {
     final app = context.read<AppState>();
-    await showModalBottomSheet(
-      context: context,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
-      builder: (sheetCtx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
+    await showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => Column(mainAxisSize: MainAxisSize.min, children: [
           ListTile(
             leading: const Icon(Icons.delete_outline),
             title: const Text('Remove from history'),
@@ -231,55 +238,75 @@ class _LibraryScreenState extends State<LibraryScreen> {
             },
           ),
         ]),
-      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
+    final spec = ProfileScope.of(context);
     return SafeArea(
       bottom: false,
-      child: app.profile == ProfileType.movies ? _moviesLibrary(app) : _shelfLibrary(app),
+      child: switch (spec.libraryLayout) {
+        LibraryLayout.progress => _moviesLibrary(app, spec),
+        LibraryLayout.shelves || LibraryLayout.private => _shelfLibrary(app, spec),
+      },
     );
   }
 
   // ------------------------------------------------------------ shared header
 
-  Widget _header(AppState app, {String? subtitle, List<Widget> actions = const []}) {
-    final p = app.profile;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 10, 12, 8),
-      child: Row(children: [
-        Container(
-          width: 46,
-          height: 46,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: LinearGradient(colors: [
-              p == ProfileType.movies ? AppColors.movies : p == ProfileType.adult ? AppColors.adult : AppColors.youtube,
-              AppColors.surface2,
+  /// Page title row. The shell header owns the avatar; this carries the
+  /// title, the stat cells and the per-page actions.
+  Widget _header(ProfileSpec spec, {required List<({String value, String label})> stats, List<Widget> actions = const []}) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 12, 0),
+        child: Row(children: [
+          Expanded(child: Text(spec.displayName, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900))),
+          ...actions,
+        ]),
+      ),
+      _statsRow(stats),
+    ]);
+  }
+
+  /// Divided stat cells in one horizontal row — the old subtitle wrapped onto
+  /// two lines on narrow phones.
+  Widget _statsRow(List<({String value, String label})> cells) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    // Natural height: the row grows with the font scale instead of clipping,
+    // and scrolls sideways if the cells do not fit.
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(Space.page, Space.xs, Space.page, 0),
+      child: Row(
+        children: [
+          for (var i = 0; i < cells.length; i++) ...[
+            if (i > 0)
+              Container(
+                width: 1,
+                height: 24,
+                margin: const EdgeInsets.symmetric(horizontal: Space.m),
+                color: scheme.outlineVariant,
+              ),
+            Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(cells[i].value, style: text.titleMedium?.copyWith(fontWeight: FontWeight.w900, color: scheme.onSurface)),
+              Text(cells[i].label, style: text.labelSmall?.copyWith(color: scheme.onSurfaceVariant)),
             ]),
-          ),
-          child: Text(p.letter, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(p.label, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w900)),
-            if (subtitle != null) Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AppColors.muted, fontSize: 11)),
-          ]),
-        ),
-        ...actions,
-        const ProfileSwitcher(),
-      ]),
+          ],
+        ],
+      ),
     );
   }
 
+  /// Artwork stays blurred only where the spec marks the library private.
+  bool get _blurOn => ProfileScope.specOf(context).libraryLayout == LibraryLayout.private && _blurAdult;
+
   // ------------------------------------------------------------ movies library
 
-  Widget _moviesLibrary(AppState app) {
+  Widget _moviesLibrary(AppState app, ProfileSpec spec) {
     // Defence in depth: never render another profile's data even if a stored
     // entry was mislabelled.
     final progress = app.progress.where((e) => profileForContent(e.type) == app.profile).toList();
@@ -293,8 +320,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
       _LibTab.watchlist: watchlist.length,
       _LibTab.liked: liked.length,
       _LibTab.history: history.length,
-      _LibTab.downloads: 0,
     };
+
+    // The spec decides which sections exist and what they are called; ids it
+    // does not know are ignored instead of being hard-coded here.
+    final sections = <({LibrarySectionSpec section, _LibTab tab})>[];
+    for (final s in spec.libraryTabs) {
+      final tab = _tabOf(s.id);
+      if (tab != null && !sections.any((e) => e.tab == tab)) sections.add((section: s, tab: tab));
+    }
+    final active = sections.any((e) => e.tab == _tab)
+        ? _tab
+        : (sections.isNotEmpty ? sections.first.tab : _LibTab.continueWatching);
 
     return RefreshIndicator(
       onRefresh: () async {
@@ -306,17 +343,23 @@ class _LibraryScreenState extends State<LibraryScreen> {
       padding: const EdgeInsets.only(bottom: 120),
       children: [
         _header(
-          app,
-          subtitle: '${continueList.length} in progress  •  ${finished.length} finished  •  ${watchlist.length} watchlist  •  ${liked.length} liked',
+          spec,
+          stats: [
+            (value: '${continueList.length}', label: 'in progress'),
+            (value: '${finished.length}', label: 'finished'),
+            (value: '${watchlist.length}', label: 'watchlist'),
+            (value: '${liked.length}', label: 'liked'),
+          ],
         ),
         SizedBox(
-          height: 40,
+          height: 44,
           child: ListView(scrollDirection: Axis.horizontal, padding: const EdgeInsets.symmetric(horizontal: 16), children: [
-            for (final tab in _LibTab.values) ...[
+            for (final e in sections) ...[
               ChoiceChip(
-                label: Text('${_tabLabel(tab)} ${counts[tab] ?? 0}'),
-                selected: _tab == tab,
-                onSelected: (_) => setState(() => _tab = tab),
+                avatar: Icon(e.section.icon, size: 15),
+                label: Text('${e.section.title} ${counts[e.tab] ?? 0}'),
+                selected: active == e.tab,
+                onSelected: (_) => setState(() => _tab = e.tab),
               ),
               const SizedBox(width: 8),
             ],
@@ -324,51 +367,60 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 10, 0),
-          child: Row(children: [
-            PopupMenuButton<_Sort>(
-              tooltip: 'Sort',
-              initialValue: _sort,
-              onSelected: (v) => setState(() => _sort = v),
-              itemBuilder: (_) => const [
-                PopupMenuItem(value: _Sort.recent, child: Text('Recent')),
-                PopupMenuItem(value: _Sort.az, child: Text('A-Z')),
-                PopupMenuItem(value: _Sort.movies, child: Text('Movies only')),
-                PopupMenuItem(value: _Sort.series, child: Text('Series only')),
-              ],
-              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                const Icon(Icons.sort, size: 17),
-                const SizedBox(width: 5),
-                Text(_sortLabel(_sort), style: const TextStyle(fontSize: 12)),
+          // Wraps instead of overflowing when the font scale or a narrow
+          // window leaves no room for all three controls on one line.
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: Space.s,
+            runSpacing: Space.xs,
+            children: [
+              PopupMenuButton<_Sort>(
+                tooltip: 'Sort',
+                initialValue: _sort,
+                onSelected: (v) => setState(() => _sort = v),
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: _Sort.recent, child: Text('Recent')),
+                  PopupMenuItem(value: _Sort.az, child: Text('A-Z')),
+                  PopupMenuItem(value: _Sort.movies, child: Text('Movies only')),
+                  PopupMenuItem(value: _Sort.series, child: Text('Series only')),
+                ],
+                child: Row(mainAxisSize: MainAxisSize.min, children: [
+                  const Icon(Icons.sort, size: 17),
+                  const SizedBox(width: 5),
+                  Text(_sortLabel(_sort), style: const TextStyle(fontSize: 12)),
+                ]),
+              ),
+              Row(mainAxisSize: MainAxisSize.min, children: [
+                FilterChip(
+                  avatar: Icon(app.historyPaused ? Icons.pause_circle_outline : Icons.play_circle_outline, size: 15),
+                  label: Text(app.historyPaused ? 'History paused' : 'Pause history', style: const TextStyle(fontSize: 10.5)),
+                  selected: app.historyPaused,
+                  onSelected: (v) => app.setHistoryPaused(v),
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert, size: 19),
+                  onSelected: (value) async {
+                    if (value == 'clear') {
+                      await app.clearHistory();
+                      _snack('Watch history cleared.');
+                    }
+                  },
+                  itemBuilder: (_) => const [PopupMenuItem(value: 'clear', child: Text('Clear history'))],
+                ),
               ]),
-            ),
-            const Spacer(),
-            FilterChip(
-              avatar: Icon(app.historyPaused ? Icons.pause_circle_outline : Icons.play_circle_outline, size: 15),
-              label: Text(app.historyPaused ? 'History paused' : 'Pause history', style: const TextStyle(fontSize: 10.5)),
-              selected: app.historyPaused,
-              onSelected: (v) => app.setHistoryPaused(v),
-            ),
-            PopupMenuButton<String>(
-              icon: const Icon(Icons.more_vert, size: 19),
-              onSelected: (value) async {
-                if (value == 'clear') {
-                  await app.clearHistory();
-                  _snack('Watch history cleared.');
-                }
-              },
-              itemBuilder: (_) => const [PopupMenuItem(value: 'clear', child: Text('Clear history'))],
-            ),
-          ]),
+            ],
+          ),
         ),
         const SizedBox(height: 8),
-        ..._moviesTabContent(app, continueList, finished, watchlist, liked, history),
+        ..._moviesTabContent(app, active, continueList, finished, watchlist, liked, history),
       ],
       ),
     );
   }
 
-  List<Widget> _moviesTabContent(AppState app, List<WatchEntry> continueList, List<WatchEntry> finished, List<SavedEntry> watchlist, List<SavedEntry> liked, List<HistoryEntry> history) {
-    switch (_tab) {
+  List<Widget> _moviesTabContent(AppState app, _LibTab tab, List<WatchEntry> continueList, List<WatchEntry> finished, List<SavedEntry> watchlist, List<SavedEntry> liked, List<HistoryEntry> history) {
+    switch (tab) {
       case _LibTab.continueWatching:
         final active = _sortProgress(continueList);
         final done = _sortProgress(finished);
@@ -396,17 +448,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
         final list = _sortHistory(history);
         if (list.isEmpty) return [const EmptyState(message: 'No watch history.\nVideos you open show up here.', icon: Icons.history)];
         return [for (final e in list) _historyRow(app, e, [])];
-      case _LibTab.downloads:
-        return [const EmptyState(message: 'Downloads are not supported in this build yet.\nStream online for now.', icon: Icons.download_outlined)];
     }
   }
 
   // ------------------------------------------------------------ YouTube / Adult
 
-  Widget _shelfLibrary(AppState app) {
-    final profile = app.profile;
-    final isAdult = profile == ProfileType.adult;
-    final history = app.history.where((h) => profileForHistory(h) == profile).toList();
+  Widget _shelfLibrary(AppState app, ProfileSpec spec) {
+    final isPrivate = spec.libraryLayout == LibraryLayout.private;
+    final history = app.history.where((h) => profileForHistory(h) == app.profile).toList();
     final videos = history.where((h) => !h.isShort).toList();
     final shorts = history.where((h) => h.isShort).toList();
     final playlists = app.collectionNames;
@@ -421,10 +470,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
         padding: const EdgeInsets.only(bottom: 120),
         children: [
           _header(
-            app,
-            subtitle: '${history.length} watched  •  ${app.watchlist.length} watch later  •  ${app.likedEntries.length} liked',
+            spec,
+            stats: [
+              (value: '${history.length}', label: 'watched'),
+              (value: '${app.watchlist.length}', label: 'watch later'),
+              (value: '${app.likedEntries.length}', label: 'liked'),
+            ],
             actions: [
-              if (isAdult) ...[
+              if (isPrivate) ...[
                 IconButton(
                   tooltip: _blurAdult ? 'Show thumbnails' : 'Blur thumbnails',
                   icon: Icon(_blurAdult ? Icons.visibility_off_outlined : Icons.visibility_outlined, size: 20),
@@ -438,7 +491,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ],
             ],
           ),
-          if (isAdult)
+          if (isPrivate)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
               child: ListTile(
@@ -497,14 +550,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
   void _openFullHistory(AppState app, {required bool blur}) {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => _FullHistoryScreen(profile: app.profile, blurAdult: blur)),
+      MaterialPageRoute(builder: (_) => _FullHistoryScreen(blurAdult: blur)),
     );
   }
 
   void _openShortsHistory(AppState app, {required bool blur}) {
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => _ShortsHistoryScreen(profile: app.profile, blurAdult: blur)),
+      MaterialPageRoute(builder: (_) => _ShortsHistoryScreen(blurAdult: blur)),
     );
   }
 
@@ -546,7 +599,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Widget _continueCard(AppState app, WatchEntry e) {
-    final blur = app.profile == ProfileType.adult && _blurAdult;
+    final blur = _blurOn;
     final saved = SavedEntry(id: e.id, title: e.title, poster: e.poster, type: e.type, subtitle: e.subtitle, channelName: e.channelName, channelId: e.channelId, savedAt: e.updatedAt);
     return Dismissible(
       key: ValueKey('continue-${e.id}'),
@@ -617,7 +670,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Widget _savedCard(AppState app, SavedEntry e, {required bool watchlist}) {
-    final blur = app.profile == ProfileType.adult && _blurAdult;
+    final blur = _blurOn;
     return Dismissible(
       key: ValueKey('saved-${watchlist ? 'w' : 'l'}-${e.id}'),
       background: Container(
@@ -660,7 +713,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Widget _historyRow(AppState app, HistoryEntry h, List<HistoryEntry> all) {
-    final blur = app.profile == ProfileType.adult && _blurAdult;
+    final blur = _blurOn;
     return Dismissible(
       key: ValueKey('history-${h.id}'),
       background: Container(
@@ -697,7 +750,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Widget _historyVideoCard(AppState app, HistoryEntry h, List<HistoryEntry> all) {
-    final blur = app.profile == ProfileType.adult && _blurAdult;
+    final blur = _blurOn;
     final progress = app.progressFor(h.id);
     return SizedBox(
       width: 210,
@@ -732,7 +785,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         child: ClipRRect(
           borderRadius: BorderRadius.circular(12),
           child: Stack(fit: StackFit.expand, children: [
-            _thumb(h.poster, blur: blur && app.profile == ProfileType.adult, fallback: Icons.play_circle_outline, width: 118, height: 208, radius: 0),
+            _thumb(h.poster, blur: blur && _blurOn, fallback: Icons.play_circle_outline, width: 118, height: 208, radius: 0),
             const DecoratedBox(
               decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87], stops: [.45, 1])),
             ),
@@ -740,7 +793,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
               Text(h.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w600, height: 1.2)),
               if (h.views.isNotEmpty) ...[
                 const SizedBox(height: 2),
-                Text('${h.views} views', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 8.5, color: Colors.white70)),
+                Text(formatViews(h.views), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 8.5, color: Colors.white70)),
               ],
             ])),
             if (progress != null) Positioned(left: 0, right: 0, bottom: 0, child: LinearProgressIndicator(value: progress.fraction, minHeight: 2.5, backgroundColor: Colors.white12, color: AppColors.accent)),
@@ -865,12 +918,14 @@ class _LibraryScreenState extends State<LibraryScreen> {
     return list;
   }
 
-  String _tabLabel(_LibTab t) => switch (t) {
-        _LibTab.continueWatching => 'Continue',
-        _LibTab.watchlist => 'Watchlist',
-        _LibTab.liked => 'Liked',
-        _LibTab.history => 'History',
-        _LibTab.downloads => 'Downloads',
+  /// The spec's section ids, mapped onto the tab the content switch handles.
+  /// Ids outside this screen's vocabulary are ignored.
+  _LibTab? _tabOf(String id) => switch (id) {
+        'continue' => _LibTab.continueWatching,
+        'watchlist' => _LibTab.watchlist,
+        'liked' => _LibTab.liked,
+        'history' => _LibTab.history,
+        _ => null,
       };
 
   String _sortLabel(_Sort s) => switch (s) {
@@ -948,9 +1003,8 @@ class _Shelf extends StatelessWidget {
 // ---------------------------------------------------------------- full history
 
 class _FullHistoryScreen extends StatefulWidget {
-  final ProfileType profile;
   final bool blurAdult;
-  const _FullHistoryScreen({required this.profile, required this.blurAdult});
+  const _FullHistoryScreen({required this.blurAdult});
 
   @override
   State<_FullHistoryScreen> createState() => _FullHistoryScreenState();
@@ -962,6 +1016,9 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
   bool _searching = false;
   String _query = '';
   bool _blur = true;
+
+  /// Artwork is only ever blurred where the spec marks the library private.
+  bool get _blurOn => ProfileScope.specOf(context).libraryLayout == LibraryLayout.private && _blur;
 
   @override
   void initState() {
@@ -1011,7 +1068,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
-    final isAdult = app.profile == ProfileType.adult;
+    final spec = ProfileScope.of(context);
     final items = app.history.where((h) {
       if (profileForHistory(h) != app.profile) return false;
       if (_filter == _HistoryFilter.videos && h.isShort) return false;
@@ -1048,7 +1105,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
               }
             }),
           ),
-          if (isAdult)
+          if (spec.libraryLayout == LibraryLayout.private)
             IconButton(
               icon: Icon(_blur ? Icons.visibility_off_outlined : Icons.visibility_outlined),
               onPressed: () => setState(() => _blur = !_blur),
@@ -1116,7 +1173,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
             child: const Icon(Icons.delete_outline),
           ),
           onDismissed: (_) => app.removeHistory(h.id),
-          child: _HistoryVideoRow(entry: h, blur: app.profile == ProfileType.adult && _blur, onTap: () => _open(app, h), onMenu: () => _itemMenu(app, h), onLongPress: () => showMediaActions(context, h.toMedia(), source: 'library')),
+          child: _HistoryVideoRow(entry: h, blur: _blurOn, onTap: () => _open(app, h), onMenu: () => _itemMenu(app, h), onLongPress: () => showMediaActions(context, h.toMedia(), source: 'library')),
         ),
       if (shorts.isNotEmpty)
         SizedBox(
@@ -1126,7 +1183,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
             scrollDirection: Axis.horizontal,
             itemCount: shorts.length,
             separatorBuilder: (_, __) => const SizedBox(width: 8),
-            itemBuilder: (_, i) => SizedBox(width: 108, child: _HistoryShortTile(entry: shorts[i], blur: app.profile == ProfileType.adult && _blur, onTap: () => _open(app, shorts[i]), onMenu: () => _itemMenu(app, shorts[i]), onLongPress: () => showMediaActions(context, shorts[i].toMedia(), source: 'library'))),
+            itemBuilder: (_, i) => SizedBox(width: 108, child: _HistoryShortTile(entry: shorts[i], blur: _blurOn, onTap: () => _open(app, shorts[i]), onMenu: () => _itemMenu(app, shorts[i]), onLongPress: () => showMediaActions(context, shorts[i].toMedia(), source: 'library'))),
           ),
         ),
     ];
@@ -1137,7 +1194,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
       final all = app.history.where((e) => e.isShort).toList();
       final shorts = all.map((e) => ShortItem(id: e.id, title: e.title, thumbnail: e.poster, streamUrl: e.streamUrl, channelName: e.channelName, channelAvatar: e.channelAvatar, channelId: e.channelId, views: e.views, source: e.type == 'adult' ? 'adult' : 'youtube')).toList();
       final index = shorts.indexWhere((s) => s.id == h.id);
-      Navigator.push(context, MaterialPageRoute(builder: (_) => ShortsScreen(contextType: app.profile == ProfileType.adult ? 'adult' : 'youtube', seedItems: shorts, initialIndex: index < 0 ? 0 : index)));
+      Navigator.push(context, MaterialPageRoute(builder: (_) => ShortsScreen(contextType: ProfileScope.specOf(context).shortsContext ?? 'youtube', seedItems: shorts, initialIndex: index < 0 ? 0 : index)));
     } else {
       final media = h.toMedia();
       if (media.isMovieLike) {
@@ -1149,16 +1206,14 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
   }
 
   Future<void> _itemMenu(AppState app, HistoryEntry h) async {
-    await showModalBottomSheet(
-      context: context,
-      builder: (sheetCtx) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Remove from history'), onTap: () { Navigator.pop(sheetCtx); app.removeHistory(h.id); }),
-          ListTile(leading: const Icon(Icons.bookmark_add_outlined), title: const Text('Add to Watch later'), onTap: () { Navigator.pop(sheetCtx); app.addToWatchlist(SavedEntry.fromHistory(h)); }),
-          ListTile(leading: const Icon(Icons.playlist_add), title: const Text('Add to playlist'), onTap: () { Navigator.pop(sheetCtx); _newPlaylist(); }),
-          ListTile(leading: const Icon(Icons.share_outlined), title: const Text('Share'), onTap: () { Navigator.pop(sheetCtx); _share(h); }),
-        ]),
-      ),
+    await showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Remove from history'), onTap: () { Navigator.pop(sheetCtx); app.removeHistory(h.id); }),
+        ListTile(leading: const Icon(Icons.bookmark_add_outlined), title: const Text('Add to Watch later'), onTap: () { Navigator.pop(sheetCtx); app.addToWatchlist(SavedEntry.fromHistory(h)); }),
+        ListTile(leading: const Icon(Icons.playlist_add), title: const Text('Add to playlist'), onTap: () { Navigator.pop(sheetCtx); _newPlaylist(); }),
+        ListTile(leading: const Icon(Icons.share_outlined), title: const Text('Share'), onTap: () { Navigator.pop(sheetCtx); _share(h); }),
+      ]),
     );
   }
 
@@ -1186,7 +1241,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
     if (h.id.startsWith('tt')) link = 'https://www.imdb.com/title/${h.id}';
     if (link.isEmpty) return;
     Clipboard.setData(ClipboardData(text: link));
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Link copied to clipboard.')));
+    showAppMessage(context, 'Link copied to clipboard.');
   }
 
   String _dateLabel(int millis) {
@@ -1310,7 +1365,7 @@ class _HistoryShortTile extends StatelessWidget {
           const DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87], stops: [.5, 1]))),
           Positioned(left: 6, right: 22, bottom: 6, child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(entry.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 9.5, fontWeight: FontWeight.w600, height: 1.2)),
-            if (entry.views.isNotEmpty) Text('${entry.views} views', style: const TextStyle(fontSize: 8, color: Colors.white70)),
+            if (entry.views.isNotEmpty) Text(formatViews(entry.views), style: const TextStyle(fontSize: 8, color: Colors.white70)),
           ])),
           Positioned(right: 0, bottom: 0, child: IconButton(iconSize: 15, visualDensity: VisualDensity.compact, icon: const Icon(Icons.more_vert), onPressed: onMenu)),
         ]),
@@ -1322,13 +1377,14 @@ class _HistoryShortTile extends StatelessWidget {
 // ---------------------------------------------------------------- shorts history
 
 class _ShortsHistoryScreen extends StatelessWidget {
-  final ProfileType profile;
   final bool blurAdult;
-  const _ShortsHistoryScreen({required this.profile, required this.blurAdult});
+  const _ShortsHistoryScreen({required this.blurAdult});
 
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
+    final spec = ProfileScope.of(context);
+    final blurred = spec.libraryLayout == LibraryLayout.private && blurAdult;
     final shorts = app.history.where((h) => h.isShort && profileForHistory(h) == app.profile).toList()..sort((a, b) => b.watchedAt.compareTo(a.watchedAt));
     final groups = <String, List<HistoryEntry>>{};
     for (final h in shorts) {
@@ -1354,7 +1410,7 @@ class _ShortsHistoryScreen extends StatelessWidget {
                     itemBuilder: (_, i) {
                       final h = group.value[i];
                       Widget image = NetImage(h.poster, fallback: Icons.play_circle_outline);
-                      if (profile == ProfileType.adult && blurAdult && h.poster.isNotEmpty) {
+                      if (blurred && h.poster.isNotEmpty) {
                         image = Stack(fit: StackFit.expand, children: [
                           ImageFiltered(imageFilter: ImageFilter.blur(sigmaX: 14, sigmaY: 14), child: image),
                           const Center(child: Icon(Icons.lock_outline, color: Colors.white70)),
@@ -1364,7 +1420,7 @@ class _ShortsHistoryScreen extends StatelessWidget {
                         onTap: () {
                           final shortsItems = shorts.map((e) => ShortItem(id: e.id, title: e.title, thumbnail: e.poster, streamUrl: e.streamUrl, channelName: e.channelName, channelAvatar: e.channelAvatar, channelId: e.channelId, views: e.views, source: e.type == 'adult' ? 'adult' : 'youtube')).toList();
                           final index = shortsItems.indexWhere((s) => s.id == h.id);
-                          Navigator.push(context, MaterialPageRoute(builder: (_) => ShortsScreen(contextType: profile == ProfileType.adult ? 'adult' : 'youtube', seedItems: shortsItems, initialIndex: index < 0 ? 0 : index)));
+                          Navigator.push(context, MaterialPageRoute(builder: (_) => ShortsScreen(contextType: spec.shortsContext ?? 'youtube', seedItems: shortsItems, initialIndex: index < 0 ? 0 : index)));
                         },
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(12),

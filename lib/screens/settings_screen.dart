@@ -1,157 +1,903 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import '../app_state.dart';
-import '../theme.dart';
-import '../widgets/profile_switcher.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../app_state.dart';
+import '../design/color.dart';
+import '../design/haptics.dart';
+import '../design/tokens.dart';
+import '../design/typography.dart';
+import '../design/ui_settings.dart';
+import '../profiles/profile_scope.dart';
+import '../services/extension_manager.dart';
+import '../widgets/ad_overlay.dart';
+import '../widgets/primitives/primitives.dart';
+
+/// The Settings hub: quick toggles on top, then a bento grid of category
+/// tiles. Tiles can be long-pressed and dragged onto each other to reorder
+/// (persisted in [UiSettings]), and each one morphs into its page through a
+/// shared [Hero] bounds transition.
 class SettingsScreen extends StatelessWidget {
   const SettingsScreen({super.key});
 
   @override
   Widget build(BuildContext context) {
-    final app = context.watch<AppState>();
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 120),
-      children: [
-        Row(children: [
-          const ProfileSwitcher(),
-          const SizedBox(width: 12),
-          const Text('Settings', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900)),
-        ]),
-        const SizedBox(height: 16),
-        _card(
-          title: 'Profile visibility',
-          icon: Icons.visibility_outlined,
-          child: Column(children: [
-            for (final p in ProfileType.values)
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                secondary: CircleAvatar(
-                  radius: 14,
-                  backgroundColor: AppColors.surface2,
-                  child: Text(p.letter, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
-                ),
-                title: Text(p.label, style: const TextStyle(fontSize: 14)),
-                subtitle: Text(app.hidden[p] == true ? 'Hidden from switcher' : 'Visible', style: const TextStyle(fontSize: 11, color: AppColors.muted)),
-                value: app.hidden[p] != true,
-                onChanged: (v) => app.setHidden(p, !v),
-              ),
-          ]),
-        ),
-        const SizedBox(height: 12),
-        _card(
-          title: 'Playback',
-          icon: Icons.play_circle_outline,
-          child: Column(children: [
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Autoplay next short', style: TextStyle(fontSize: 14)),
-              subtitle: const Text('Continue automatically in the shorts feed', style: TextStyle(fontSize: 11, color: AppColors.muted)),
-              value: true,
-              onChanged: (_) {},
+    final ui = context.watch<UiSettings>();
+    final spec = ProfileScope.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final order = _orderedCategories(ui.settingsOrder);
+
+    return SafeArea(
+      bottom: false,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(Space.page, Space.m, Space.page, 120),
+        children: [
+          Text('Settings', style: text.headlineMedium?.copyWith(fontWeight: FontWeight.w900, color: scheme.onSurface)),
+          const SizedBox(height: Space.xxs),
+          Text('${spec.displayName} profile', style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+          const SizedBox(height: Space.l),
+          const _QuickToggles(),
+          const SizedBox(height: Space.l),
+          LayoutBuilder(builder: (context, constraints) {
+            const gap = Space.m;
+            final half = (constraints.maxWidth - gap) / 2;
+            return Wrap(
+              spacing: gap,
+              runSpacing: gap,
+              children: [
+                for (var i = 0; i < order.length; i++)
+                  _BentoSlot(
+                    category: order[i],
+                    width: order[i].wide ? constraints.maxWidth : half,
+                    accent: _accentFor(scheme, order[i]),
+                  ),
+              ],
+            );
+          }),
+          const SizedBox(height: Space.xxl),
+          Center(
+            child: Text(
+              'Streamix • black & blue',
+              style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant.withValues(alpha: .6)),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Data saver', style: TextStyle(fontSize: 14)),
-              subtitle: const Text('Prefer lower quality streams', style: TextStyle(fontSize: 11, color: AppColors.muted)),
-              value: false,
-              onChanged: (_) {},
-            ),
-          ]),
-        ),
-        const SizedBox(height: 12),
-        _card(
-          title: 'Ads',
-          icon: Icons.campaign_outlined,
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('A short sponsored ad may play once per day on launch and before normal video playback. Shorts do not show pre-roll ads.', style: TextStyle(fontSize: 12, color: AppColors.muted, height: 1.4)),
-            const SizedBox(height: 10),
-            OutlinedButton.icon(
-              onPressed: () => app.triggerAd('manual'),
-              icon: const Icon(Icons.play_arrow_rounded),
-              label: const Text('Preview ad'),
-            ),
-          ]),
-        ),
-        const SizedBox(height: 12),
-        _card(
-          title: 'Data',
-          icon: Icons.storage_outlined,
-          child: Column(children: [
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.history),
-              title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
-              subtitle: Text('${app.history.length} entries', style: const TextStyle(fontSize: 11, color: AppColors.muted)),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () => app.clearHistory(),
-            ),
-            const Divider(height: 1),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.cleaning_services_outlined),
-              title: const Text('Clear cache', style: TextStyle(fontSize: 14)),
-              subtitle: const Text('Image and video cache', style: TextStyle(fontSize: 11, color: AppColors.muted)),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cache clear is not available in this build.')));
-              },
-            ),
-          ]),
-        ),
-        const SizedBox(height: 12),
-        _card(
-          title: 'About',
-          icon: Icons.info_outline,
-          child: Column(children: const [
-            _kv('App', 'Streamix'),
-            _kv('Version', '1.0.4+282 (Flutter)'),
-            _kv('Movies & Series', 'Castle / Plavio sources'),
-            _kv('YouTube', 'Direct extraction (youtube_explode_dart)'),
-            _kv('Adult videos', 'PornHat'),
-            _kv('Adult shorts', 'FikFap / RedGifs'),
-            _kv('Design', 'Material 3'),
-          ]),
-        ),
-        const SizedBox(height: 18),
-        Center(child: Text('Made with ♥ for Streamix', style: TextStyle(color: AppColors.muted.withValues(alpha: .7), fontSize: 11))),
-      ],
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _card({required String title, required IconData icon, required Widget child}) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(20), border: Border.all(color: Colors.white.withValues(alpha: .04))),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          Container(
-            width: 32,
-            height: 32,
-            decoration: BoxDecoration(color: AppColors.surface2, borderRadius: BorderRadius.circular(10)),
-            child: Icon(icon, size: 17, color: AppColors.accent),
+  /// The saved order first, then any category it does not mention (new ones
+  /// appear at the end instead of vanishing).
+  static List<_SettingsCategory> _orderedCategories(List<String> saved) {
+    final out = <_SettingsCategory>[];
+    for (final id in saved) {
+      final category = _SettingsCategory.values.where((c) => c.id == id).firstOrNull;
+      if (category != null && !out.contains(category)) out.add(category);
+    }
+    for (final category in _SettingsCategory.values) {
+      if (!out.contains(category)) out.add(category);
+    }
+    return out;
+  }
+
+  /// A per-category accent derived from the scheme (never a raw colour): the
+  /// primary hue rotated a little per category so the bento reads as a family.
+  static Color _accentFor(ColorScheme scheme, _SettingsCategory category) {
+    final hsl = HSLColor.fromColor(scheme.primary);
+    final hue = (hsl.hue + category.index * 22) % 360;
+    return hsl.withHue(hue).withSaturation(hsl.saturation.clamp(.45, .9)).toColor();
+  }
+}
+
+// ---------------------------------------------------------------- quick toggles
+
+class _QuickToggles extends StatelessWidget {
+  const _QuickToggles();
+
+  @override
+  Widget build(BuildContext context) {
+    final ui = context.watch<UiSettings>();
+    final calm = ui.calm(MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+    return Wrap(spacing: Space.s, runSpacing: Space.s, children: [
+      ToggleChip(
+        label: 'Calm mode',
+        icon: Icons.self_improvement_rounded,
+        selected: calm,
+        onTap: () => ui.setCalm(!calm),
+      ),
+      ToggleChip(
+        label: 'Haptics',
+        icon: Icons.vibration_rounded,
+        selected: ui.haptics,
+        onTap: () => ui.setHaptics(!ui.haptics),
+      ),
+      ToggleChip(
+        label: switch (ui.themeVariant) {
+          ThemeVariant.dark => 'Dark theme',
+          ThemeVariant.dusk => 'Dusk theme',
+          ThemeVariant.oled => 'OLED theme',
+        },
+        icon: Icons.dark_mode_outlined,
+        selected: ui.themeVariant != ThemeVariant.dark,
+        onTap: () {
+          final next = ThemeVariant.values[(ui.themeVariant.index + 1) % ThemeVariant.values.length];
+          ui.setThemeVariant(next);
+        },
+      ),
+    ]);
+  }
+}
+
+// ---------------------------------------------------------------- categories
+
+enum _SettingsCategory { appearance, profiles, playback, ads, storage, extensions, about }
+
+extension on _SettingsCategory {
+  String get id => name;
+
+  String get title => switch (this) {
+        _SettingsCategory.appearance => 'Appearance',
+        _SettingsCategory.profiles => 'Profiles',
+        _SettingsCategory.playback => 'Playback',
+        _SettingsCategory.ads => 'Ads',
+        _SettingsCategory.storage => 'Storage',
+        _SettingsCategory.extensions => 'Extensions',
+        _SettingsCategory.about => 'About',
+      };
+
+  String get summary => switch (this) {
+        _SettingsCategory.appearance => 'Theme, font, motion',
+        _SettingsCategory.profiles => 'Visibility in the switcher',
+        _SettingsCategory.playback => 'History and resume',
+        _SettingsCategory.ads => 'Once-a-day sponsor slot',
+        _SettingsCategory.storage => 'Caches and history',
+        _SettingsCategory.extensions => 'CloudStream providers',
+        _SettingsCategory.about => 'Version and sources',
+      };
+
+  IconData get icon => switch (this) {
+        _SettingsCategory.appearance => Icons.palette_outlined,
+        _SettingsCategory.profiles => Icons.people_outline_rounded,
+        _SettingsCategory.playback => Icons.play_circle_outline_rounded,
+        _SettingsCategory.ads => Icons.campaign_outlined,
+        _SettingsCategory.storage => Icons.storage_outlined,
+        _SettingsCategory.extensions => Icons.extension_outlined,
+        _SettingsCategory.about => Icons.info_outline_rounded,
+      };
+
+  /// Full-width tiles are the ones with the most controls.
+  bool get wide => this == _SettingsCategory.appearance || this == _SettingsCategory.ads;
+}
+
+// ---------------------------------------------------------------- bento slot
+
+class _BentoSlot extends StatelessWidget {
+  final _SettingsCategory category;
+  final double width;
+  final Color accent;
+
+  const _BentoSlot({required this.category, required this.width, required this.accent});
+
+  String get _heroTag => 'settings-${category.id}';
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final ui = context.read<UiSettings>();
+    final visual = _BentoVisual(category: category, accent: accent);
+
+    final tile = Hero(
+      tag: _heroTag,
+      child: Material(
+        color: scheme.surfaceContainer,
+        borderRadius: const BorderRadius.all(Radius.circular(Radii.card)),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () {
+            Haptics.selection();
+            Navigator.of(context).push(MaterialPageRoute(builder: (_) => _SettingsCategoryPage(category: category, accent: accent, heroTag: _heroTag)));
+          },
+          child: SizedBox(width: width, child: visual),
+        ),
+      ),
+    );
+
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (details) => details.data != category.id,
+      onAcceptWithDetails: (details) {
+        final current = SettingsScreen._orderedCategories(ui.settingsOrder).map((c) => c.id).toList();
+        final from = current.indexOf(details.data);
+        final to = current.indexOf(category.id);
+        if (from < 0 || to < 0) return;
+        final moved = current.removeAt(from);
+        current.insert(to, moved);
+        Haptics.selection();
+        ui.setSettingsOrder(current);
+      },
+      builder: (context, candidate, rejected) => LongPressDraggable<String>(
+        data: category.id,
+        hapticFeedbackOnStart: true,
+        feedback: Material(
+          color: Colors.transparent,
+          child: SizedBox(width: width, child: Opacity(opacity: .92, child: _BentoVisual(category: category, accent: accent))),
+        ),
+        childWhenDragging: Opacity(opacity: .3, child: tile),
+        child: tile,
+      ),
+    );
+  }
+}
+
+class _BentoVisual extends StatelessWidget {
+  final _SettingsCategory category;
+  final Color accent;
+
+  const _BentoVisual({required this.category, required this.accent});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.all(Space.l),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Container(
+              width: Sizes.avatar,
+              height: Sizes.avatar,
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: .16),
+                borderRadius: const BorderRadius.all(Radius.circular(Radii.thumb)),
+              ),
+              child: Icon(category.icon, size: Sizes.icon, color: accent),
+            ),
+            const Spacer(),
+            Icon(Icons.drag_indicator_rounded, size: Sizes.iconSmall, color: scheme.onSurfaceVariant.withValues(alpha: .5)),
+          ]),
+          SizedBox(height: category.wide ? Space.m : Space.l),
+          Text(category.title, style: text.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: scheme.onSurface)),
+          const SizedBox(height: Space.xxs),
+          Text(
+            category.summary,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
           ),
-          const SizedBox(width: 10),
-          Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800)),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- category page
+
+class _SettingsCategoryPage extends StatelessWidget {
+  final _SettingsCategory category;
+  final Color accent;
+  final String heroTag;
+
+  const _SettingsCategoryPage({required this.category, required this.accent, required this.heroTag});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Scaffold(
+      appBar: AppBar(title: Text(category.title)),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(Space.page, Space.s, Space.page, Space.xxxl),
+        children: [
+          Hero(
+            tag: heroTag,
+            child: Material(
+              color: scheme.surfaceContainer,
+              borderRadius: const BorderRadius.all(Radius.circular(Radii.card)),
+              child: Padding(
+                padding: const EdgeInsets.all(Space.l),
+                child: Row(children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: .16),
+                      borderRadius: const BorderRadius.all(Radius.circular(Radii.thumb)),
+                    ),
+                    child: Icon(category.icon, color: accent),
+                  ),
+                  const SizedBox(width: Space.m),
+                  Expanded(
+                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                      Text(category.title, style: text.titleLarge?.copyWith(fontWeight: FontWeight.w900)),
+                      Text(category.summary, style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+                    ]),
+                  ),
+                ]),
+              ),
+            ),
+          ),
+          const SizedBox(height: Space.l),
+          switch (category) {
+            _SettingsCategory.appearance => const _AppearanceSection(),
+            _SettingsCategory.profiles => const _ProfilesSection(),
+            _SettingsCategory.playback => const _PlaybackSection(),
+            _SettingsCategory.ads => const _AdsSection(),
+            _SettingsCategory.storage => const _StorageSection(),
+            _SettingsCategory.extensions => const _ExtensionsSection(),
+            _SettingsCategory.about => const _AboutSection(),
+          },
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- sections
+
+/// Card wrapper shared by every section on a category page.
+class _SectionCard extends StatelessWidget {
+  final String? title;
+  final Widget child;
+
+  const _SectionCard({this.title, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: Space.m),
+      child: Material(
+        color: scheme.surfaceContainer,
+        borderRadius: const BorderRadius.all(Radius.circular(Radii.card)),
+        clipBehavior: Clip.antiAlias,
+        child: Padding(
+          padding: const EdgeInsets.all(Space.l),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (title != null) ...[
+                Text(title!, style: text.titleSmall?.copyWith(fontWeight: FontWeight.w800, color: scheme.onSurface)),
+                const SizedBox(height: Space.m),
+              ],
+              child,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AppearanceSection extends StatelessWidget {
+  const _AppearanceSection();
+
+  @override
+  Widget build(BuildContext context) {
+    final ui = context.watch<UiSettings>();
+    final scheme = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Column(children: [
+      _SectionCard(
+        title: 'Theme',
+        child: SegmentedGroup<ThemeVariant>(
+          semanticsLabel: 'Theme variant',
+          value: ui.themeVariant,
+          onChanged: ui.setThemeVariant,
+          items: const [
+            SegmentedItem(value: ThemeVariant.dark, label: 'Dark', icon: Icons.dark_mode_outlined),
+            SegmentedItem(value: ThemeVariant.dusk, label: 'Dusk', icon: Icons.brightness_4_outlined),
+            SegmentedItem(value: ThemeVariant.oled, label: 'OLED', icon: Icons.contrast_rounded),
+          ],
+        ),
+      ),
+      _SectionCard(
+        title: 'Text size',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Expanded(
+              child: Slider(
+                value: ui.fontScale,
+                min: StreamixType.minScale,
+                max: StreamixType.maxScale,
+                divisions: 11,
+                label: '${(ui.fontScale * 100).round()}%',
+                onChanged: ui.setFontScale,
+              ),
+            ),
+            SizedBox(
+              width: 48,
+              child: Text('${(ui.fontScale * 100).round()}%', textAlign: TextAlign.end, style: text.labelLarge),
+            ),
+          ]),
+          Text(
+            'The quick brown fox jumps over the lazy dog',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: text.bodyMedium?.copyWith(fontSize: 14 * ui.fontScale, color: scheme.onSurfaceVariant),
+          ),
         ]),
-        const SizedBox(height: 10),
-        child,
+      ),
+      _SectionCard(
+        title: 'Font',
+        child: Wrap(spacing: Space.s, runSpacing: Space.s, children: [
+          for (final family in StreamixType.families.entries)
+            ToggleChip(
+              label: family.value,
+              selected: ui.fontFamily == family.key,
+              onTap: () => ui.setFontFamily(family.key),
+            ),
+        ]),
+      ),
+      _SectionCard(
+        title: 'Dock',
+        child: SegmentedGroup<DockStyle>(
+          semanticsLabel: 'Dock style',
+          value: ui.dockStyle,
+          onChanged: ui.setDockStyle,
+          items: [
+            for (final style in DockStyle.values)
+              SegmentedItem(value: style, label: style.label),
+          ],
+        ),
+      ),
+      _SectionCard(
+        title: 'Motion & feedback',
+        child: Column(children: [
+          _SwitchRow(
+            title: 'Calm mode',
+            subtitle: 'Shorten or skip expressive motion',
+            value: ui.calm(MediaQuery.maybeOf(context)?.disableAnimations ?? false),
+            onChanged: ui.setCalm,
+          ),
+          _SwitchRow(
+            title: 'Haptics',
+            subtitle: 'Vibrate on selections and presses',
+            value: ui.haptics,
+            onChanged: ui.setHaptics,
+          ),
+        ]),
+      ),
+    ]);
+  }
+}
+
+class _ProfilesSection extends StatelessWidget {
+  const _ProfilesSection();
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppState>();
+    final scheme = Theme.of(context).colorScheme;
+    return _SectionCard(
+      title: 'Profile visibility',
+      child: Column(children: [
+        for (final p in ProfileType.values)
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            secondary: CircleAvatar(
+              radius: 15,
+              backgroundColor: scheme.surfaceContainerHighest,
+              child: Text(p.letter, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+            ),
+            title: Text(p.label, style: const TextStyle(fontSize: 14)),
+            subtitle: Text(
+              app.hidden[p] == true ? 'Hidden from the switcher' : 'Visible in the switcher',
+              style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+            ),
+            value: app.hidden[p] != true,
+            onChanged: (visible) => app.setHidden(p, !visible),
+          ),
       ]),
     );
   }
 }
 
-class _kv extends StatelessWidget {
-  final String k;
-  final String v;
-  const _kv(this.k, this.v);
+class _PlaybackSection extends StatelessWidget {
+  const _PlaybackSection();
+
   @override
   Widget build(BuildContext context) {
+    final app = context.watch<AppState>();
+    return _SectionCard(
+      title: 'Watch history',
+      child: Column(children: [
+        _SwitchRow(
+          title: 'Pause history',
+          subtitle: app.historyPaused ? 'New videos are not being recorded' : 'Videos you watch are recorded',
+          value: app.historyPaused,
+          onChanged: (v) => app.setHistoryPaused(v),
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.delete_sweep_outlined),
+          title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
+          subtitle: Text('${app.history.length} entries', style: const TextStyle(fontSize: 11.5)),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: app.clearHistory,
+        ),
+      ]),
+    );
+  }
+}
+
+class _AdsSection extends StatelessWidget {
+  const _AdsSection();
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppState>();
+    final scheme = Theme.of(context).colorScheme;
+    return _SectionCard(
+      title: 'Sponsored slot',
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(
+          'A short sponsored ad may play once per day on launch and before normal video playback. Shorts never show pre-roll ads.',
+          style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant, height: 1.45),
+        ),
+        const SizedBox(height: Space.m),
+        OutlinedButton.icon(
+          onPressed: () => app.triggerAd('manual'),
+          icon: const Icon(Icons.play_arrow_rounded),
+          label: const Text('Preview ad'),
+        ),
+      ]),
+    );
+  }
+}
+
+class _StorageSection extends StatefulWidget {
+  const _StorageSection();
+
+  @override
+  State<_StorageSection> createState() => _StorageSectionState();
+}
+
+class _StorageSectionState extends State<_StorageSection> {
+  int _imageBytes = 0;
+  int _feedBytes = 0;
+  int _adBytes = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _measure();
+  }
+
+  Future<void> _measure() async {
+    final image = PaintingBinding.instance.imageCache.currentSizeBytes;
+    var feed = 0;
+    var ad = 0;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      feed = utf8.encode(sp.getString('yt_home_cache') ?? '').length;
+      ad = utf8.encode(sp.getString('ad_cached_media') ?? '').length +
+          utf8.encode(sp.getString('ad_cached_click') ?? '').length;
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _imageBytes = image;
+      _feedBytes = feed;
+      _adBytes = ad;
+    });
+  }
+
+  static String _size(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  Future<void> _clearImage() async {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    await _measure();
+    if (mounted) showAppMessage(context, 'Image cache cleared.');
+  }
+
+  Future<void> _clearFeed() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.remove('yt_home_cache');
+    } catch (_) {}
+    await _measure();
+    if (mounted) showAppMessage(context, 'YouTube home cache cleared.');
+  }
+
+  Future<void> _clearAds() async {
+    await AdOverlay.clearCache();
+    await _measure();
+    if (mounted) showAppMessage(context, 'Sponsored creative cleared.');
+  }
+
+  Future<void> _clearAll() async {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.remove('yt_home_cache');
+    } catch (_) {}
+    await AdOverlay.clearCache();
+    await _measure();
+    if (mounted) showAppMessage(context, 'Caches cleared.');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final app = context.watch<AppState>();
+    final scheme = Theme.of(context).colorScheme;
+    final total = _imageBytes + _feedBytes + _adBytes;
+    final subtitle = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
+    return _SectionCard(
+      title: 'Caches',
+      child: Column(children: [
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.image_outlined),
+          title: const Text('Clear image cache', style: TextStyle(fontSize: 14)),
+          subtitle: Text('Posters and thumbnails · ${_size(_imageBytes)}', style: subtitle),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: _clearImage,
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.home_outlined),
+          title: const Text('Clear YouTube home cache', style: TextStyle(fontSize: 14)),
+          subtitle: Text('Saved feed and shorts · ${_size(_feedBytes)}', style: subtitle),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: _clearFeed,
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.campaign_outlined),
+          title: const Text('Clear sponsored creative', style: TextStyle(fontSize: 14)),
+          subtitle: Text('Cached ad video · ${_size(_adBytes)}', style: subtitle),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: _clearAds,
+        ),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.history),
+          title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
+          subtitle: Text('${app.history.length} entries', style: subtitle),
+          trailing: const Icon(Icons.chevron_right),
+          onTap: app.clearHistory,
+        ),
+        const SizedBox(height: Space.s),
+        Row(children: [
+          Expanded(child: Text('About ${_size(total)} cached', style: subtitle)),
+          TextButton.icon(
+            onPressed: _clearAll,
+            icon: const Icon(Icons.cleaning_services_outlined),
+            label: const Text('Clear all caches'),
+          ),
+        ]),
+      ]),
+    );
+  }
+}
+
+class _ExtensionsSection extends StatefulWidget {
+  const _ExtensionsSection();
+
+  @override
+  State<_ExtensionsSection> createState() => _ExtensionsSectionState();
+}
+
+class _ExtensionsSectionState extends State<_ExtensionsSection> {
+  final _manager = ExtensionManager.instance;
+  final _repoField = TextEditingController();
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _manager.load();
+  }
+
+  @override
+  void dispose() {
+    _repoField.dispose();
+    super.dispose();
+  }
+
+  Future<void> _addRepo() async {
+    final ok = await _manager.addRepo(_repoField.text);
+    if (!mounted) return;
+    if (ok) _repoField.clear();
+    final error = _manager.error;
+    if (!ok && error != null) showAppMessage(context, error, tone: AppMessageTone.error);
+  }
+
+  Future<void> _install(ExtensionPlugin plugin) async {
+    setState(() => _busy = true);
+    final ok = await _manager.install(plugin);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showAppMessage(
+      context,
+      ok ? '${plugin.name} downloaded.' : (_manager.error ?? 'Download failed.'),
+      tone: ok ? AppMessageTone.success : AppMessageTone.error,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final note = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
+    return AnimatedBuilder(
+      animation: _manager,
+      builder: (context, _) => Column(children: [
+        _SectionCard(
+          title: 'Repositories',
+          child: Column(children: [
+            for (final repo in _manager.repos)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.link_rounded),
+                title: Text(repo.name.isEmpty ? repo.url : repo.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14)),
+                subtitle: Text(repo.url, maxLines: 1, overflow: TextOverflow.ellipsis, style: note),
+                trailing: IconButton(
+                  tooltip: 'Remove repository',
+                  icon: const Icon(Icons.delete_outline_rounded),
+                  onPressed: () => _manager.removeRepo(repo.url),
+                ),
+              ),
+            if (_manager.repos.isEmpty)
+              Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text('No repository yet. Add one below.', style: note)),
+            const SizedBox(height: 8),
+            Row(children: [
+              Expanded(
+                child: TextField(
+                  controller: _repoField,
+                  onSubmitted: (_) => _addRepo(),
+                  decoration: const InputDecoration(isDense: true, hintText: 'Repository URL or shortcode', border: OutlineInputBorder()),
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(onPressed: _addRepo, child: const Text('Add')),
+            ]),
+          ]),
+        ),
+        _SectionCard(
+          title: 'Available extensions',
+          child: Column(children: [
+            if (_manager.loading) const Padding(padding: EdgeInsets.all(12), child: LinearProgressIndicator()),
+            if (!_manager.loading && _manager.available.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  _manager.repos.isEmpty
+                      ? 'Add a CloudStream repository to list its extensions.'
+                      : 'No extensions found in the added repositories.',
+                  style: note,
+                ),
+              ),
+            for (final plugin in _manager.available)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.extension_outlined),
+                title: Text(plugin.name, style: const TextStyle(fontSize: 14)),
+                subtitle: Text(
+                  [
+                    if (plugin.authors.isNotEmpty) plugin.authors.join(', '),
+                    'v${plugin.version}',
+                    if (plugin.tvTypes.isNotEmpty) plugin.tvTypes.take(3).join(' / '),
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: note,
+                ),
+                trailing: _manager.hasUpdate(plugin)
+                    ? FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Update'))
+                    : _manager.isInstalled(plugin)
+                        ? const Icon(Icons.check_circle_outline)
+                        : FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Install')),
+              ),
+          ]),
+        ),
+        _SectionCard(
+          title: 'Installed extensions',
+          child: Column(children: [
+            if (_manager.installed.isEmpty)
+              Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text('Nothing installed yet.', style: note)),
+            for (final ext in _manager.installed)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.extension_rounded),
+                title: Text(ext.name, style: const TextStyle(fontSize: 14)),
+                subtitle: Text('v${ext.version}${ext.authors.isNotEmpty ? ' · ${ext.authors.join(', ')}' : ''}', style: note),
+                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                  Switch(value: ext.enabled, onChanged: (v) => _manager.setEnabled(ext.internalName, v)),
+                  IconButton(
+                    tooltip: 'Remove',
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    onPressed: () => _manager.uninstall(ext.internalName),
+                  ),
+                ]),
+              ),
+          ]),
+        ),
+        _SectionCard(
+          title: 'How this works',
+          child: Text(
+            'Repositories and downloaded extensions are stored on this device. Running a CloudStream extension needs the CloudStream provider runtime; this build manages and keeps them ready, and providers appear here once the runtime is connected.',
+            style: note.copyWith(height: 1.45),
+          ),
+        ),
+      ]),
+    );
+  }
+}
+
+class _AboutSection extends StatelessWidget {
+  const _AboutSection();
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return _SectionCard(
+      title: 'Streamix',
+      child: Column(children: [
+        _KeyValue('Version', '1.1.1+286'),
+        _KeyValue('Design', 'Material 3 Expressive'),
+        const Divider(height: Space.xl),
+        _KeyValue('Movies & Series', 'Castle / Plavio'),
+        _KeyValue('YouTube', 'InnerTube + youtube_explode'),
+        _KeyValue('Adult videos', 'PornHat'),
+        _KeyValue('Adult shorts', 'FikFap / RedGifs'),
+        const SizedBox(height: Space.m),
+        Text(
+          'Everything is streamed; nothing is stored on device except your watch history and preferences.',
+          style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant, height: 1.4),
+        ),
+      ]),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- small rows
+
+class _SwitchRow extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  const _SwitchRow({required this.title, required this.subtitle, required this.value, required this.onChanged});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(title, style: const TextStyle(fontSize: 14)),
+      subtitle: Text(subtitle, style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+      value: value,
+      onChanged: onChanged,
+    );
+  }
+}
+
+class _KeyValue extends StatelessWidget {
+  final String label;
+  final String value;
+
+  const _KeyValue(this.label, this.value);
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 5),
+      padding: const EdgeInsets.symmetric(vertical: Space.xs),
       child: Row(children: [
-        Expanded(child: Text(k, style: const TextStyle(color: AppColors.muted, fontSize: 12.5))),
-        Text(v, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+        Expanded(child: Text(label, style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12.5))),
+        Text(value, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
       ]),
     );
   }

@@ -48,6 +48,48 @@ class CastleService {
     return all.values.toList();
   }
 
+  static Map _extras(Map m) => m['app_extras'] is Map ? m['app_extras'] as Map : const {};
+
+  static String _rating(Map m) {
+    final imdb = (m['imdbRating'] ?? '').toString();
+    if (imdb.isNotEmpty) return imdb;
+    final ratings = _extras(m)['ratings'];
+    if (ratings is Map) {
+      for (final v in ratings.values) {
+        if (v is Map) {
+          final rating = (v['rating'] ?? '').toString();
+          if (rating.isNotEmpty) return rating;
+        }
+      }
+    }
+    return '';
+  }
+
+  static List<String> _genres(Map m) {
+    final raw = m['genres'] ?? m['genre'];
+    if (raw is List) return raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
+    if (raw is String && raw.isNotEmpty) return [raw];
+    return const [];
+  }
+
+  static List<String> _cast(Map m) {
+    final names = (_extras(m)['cast'] as List? ?? const [])
+        .whereType<Map>()
+        .map((e) => (e['name'] ?? '').toString())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (names.isNotEmpty) return names;
+    return (m['cast'] as List? ?? const []).map((e) => e.toString()).where((e) => e.isNotEmpty).toList();
+  }
+
+  static List<String> _castPhotos(Map m) =>
+      (_extras(m)['cast'] as List? ?? const []).whereType<Map>().map((e) => (e['photo'] ?? '').toString()).toList();
+
+  static String _trailerId(Map m) {
+    final trailers = (m['trailers'] as List? ?? const []).whereType<Map>();
+    return trailers.isEmpty ? '' : (trailers.first['source'] ?? '').toString();
+  }
+
   static MediaItem _meta(Map m) {
     return MediaItem(
       id: (m['id'] ?? m['imdbId'] ?? '').toString(),
@@ -58,6 +100,12 @@ class CastleService {
       type: ((m['type'] ?? 'movie') == 'series') ? 'series' : 'movie',
       subtitle: (m['releaseInfo'] ?? '').toString(),
       description: (m['description'] ?? '').toString(),
+      rating: _rating(m),
+      duration: (m['runtime'] ?? '').toString(),
+      genres: _genres(m),
+      cast: _cast(m),
+      castPhotos: _castPhotos(m),
+      trailerId: _trailerId(m),
     );
   }
 
@@ -78,30 +126,28 @@ class CastleService {
                 description: (v['overview'] ?? '').toString(),
               ))
           .toList();
-      final genres = (metaMap['genres'] as List? ?? metaMap['genre'] as List? ?? []).map((e) => e.toString()).toList();
-      final extras = metaMap['app_extras'] is Map ? metaMap['app_extras'] as Map : const {};
-      final extrasCast = (extras['cast'] as List? ?? []).whereType<Map>().toList();
-      final cast = extrasCast.isNotEmpty
-          ? extrasCast.map((e) => (e['name'] ?? '').toString()).where((e) => e.isNotEmpty).toList()
-          : (metaMap['cast'] as List? ?? metaMap['actors'] as List? ?? []).map((e) => e.toString()).toList();
-      final castPhotos = extrasCast.map((e) => (e['photo'] ?? '').toString()).toList();
+      final genres = _genres(metaMap);
+      final cast = _cast(metaMap);
+      final castPhotos = _castPhotos(metaMap);
       final trailers = (metaMap['trailers'] as List? ?? []).whereType<Map>().toList();
       final trailerId = trailers.isNotEmpty ? (trailers.first['source'] ?? '').toString() : '';
+      final rating = _rating(metaMap);
+      final runtime = (metaMap['runtime'] ?? '').toString();
       return MediaItem(
         id: item.id,
         title: (metaMap['name'] ?? item.title).toString(),
         poster: (metaMap['poster'] ?? item.poster).toString(),
         backdrop: (metaMap['background'] ?? item.backdrop).toString(),
-        logo: (metaMap['logo'] ?? '').toString(),
+        logo: (metaMap['logo'] ?? item.logo).toString(),
         type: item.type,
         subtitle: (metaMap['releaseInfo'] ?? item.subtitle).toString(),
         description: (metaMap['description'] ?? item.description).toString(),
-        rating: (metaMap['imdbRating'] ?? '').toString(),
-        duration: (metaMap['runtime'] ?? '').toString(),
-        genres: genres,
-        cast: cast,
-        castPhotos: castPhotos,
-        trailerId: trailerId,
+        rating: rating.isNotEmpty ? rating : item.rating,
+        duration: runtime.isNotEmpty ? runtime : item.duration,
+        genres: genres.isNotEmpty ? genres : item.genres,
+        cast: cast.isNotEmpty ? cast : item.cast,
+        castPhotos: castPhotos.isNotEmpty ? castPhotos : item.castPhotos,
+        trailerId: trailerId.isNotEmpty ? trailerId : item.trailerId,
         episodes: episodes,
       );
     } catch (_) {

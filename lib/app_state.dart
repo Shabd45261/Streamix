@@ -336,7 +336,6 @@ class AppState extends ChangeNotifier {
   bool showAd = false;
   int adSerial = 0;
   String adReason = 'launch';
-  String? adClickUrl;
   DateTime lastAd = DateTime.fromMillisecondsSinceEpoch(0);
   bool ready = false;
   SharedPreferences? _sp;
@@ -345,7 +344,13 @@ class AppState extends ChangeNotifier {
   Set<String> get liked => (_liked[profile] ?? const {}).keys.toSet();
   List<SavedEntry> get likedEntries => (_liked[profile] ?? const {}).values.toList();
   List<SavedEntry> get watchlist => (_watchlist[profile] ?? const {}).values.toList();
-  List<WatchEntry> get progress => (_progress[profile] ?? const {}).values.toList();
+  List<WatchEntry> get progress {
+    final list = (_progress[profile] ?? const {}).values.toList();
+    // Most recently watched first; the map keeps insertion order, which is
+    // the opposite of what Continue Watching needs.
+    list.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return list;
+  }
   List<String> get recentSearches => _recent[profile] ?? const [];
   bool get hasPin => _pin.isNotEmpty;
 
@@ -374,17 +379,6 @@ class AppState extends ChangeNotifier {
     _migrateLegacy(sp);
     ready = true;
     notifyListeners();
-    // One launch ad per day.
-    _triggerLaunchAdOncePerDay();
-  }
-
-  void _triggerLaunchAdOncePerDay() {
-    final today = DateTime.now();
-    final key = '${today.year}-${today.month}-${today.day}';
-    final last = _sp?.getString('launch_ad_day');
-    if (last == key) return;
-    _sp?.setString('launch_ad_day', key);
-    triggerAd('launch');
   }
 
   void _loadProfile(SharedPreferences sp, ProfileType p) {
@@ -583,8 +577,21 @@ class AppState extends ChangeNotifier {
     triggerAd('video');
   }
 
-  void setAdClickUrl(String? url) {
-    adClickUrl = url;
+  /// The pre-roll policy: every video, movie or series episode on the Movies
+  /// and Adult profiles; every second video on the YouTube profile; never for
+  /// shorts or trailers. A video only ever gets one ad per app session, so
+  /// closing and reopening it does not show another.
+  final Set<String> _adSeenThisSession = {};
+
+  void maybeTriggerVideoAd(String mediaType, String key) {
+    if (mediaType == 'short' || mediaType == 'adult_short') return;
+    if (!_adSeenThisSession.add(key)) return;
+    if (mediaType == 'youtube') {
+      final count = (_sp?.getInt('yt_ad_counter') ?? 0) + 1;
+      _sp?.setInt('yt_ad_counter', count);
+      if (count % 2 != 0) return;
+    }
+    triggerVideoAd();
   }
 
   // Kept as no-op for older call sites; interval/profile ads removed.
@@ -592,7 +599,6 @@ class AppState extends ChangeNotifier {
 
   void closeAd() {
     showAd = false;
-    adClickUrl = null;
     notifyListeners();
   }
 
