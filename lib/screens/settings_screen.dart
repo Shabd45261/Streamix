@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../app_state.dart';
 import '../design/color.dart';
@@ -726,10 +727,141 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
     );
   }
 
+  /// Removes a repository together with its downloaded extensions, exactly
+  /// like CloudStream, after a confirmation.
+  Future<void> _removeRepo(ExtensionRepo repo) async {
+    final owned = _manager.installed.where((e) => e.repoUrl == repo.url).length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove repository?'),
+        content: Text(
+          '${repo.name.isEmpty ? repo.url : repo.name} will be removed'
+          '${owned > 0 ? ' and its $owned downloaded extension${owned == 1 ? '' : 's'} deleted' : ''}.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Remove')),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    if (_filterRepo == repo.url) _filterRepo = null;
+    await _manager.removeRepo(repo.url);
+  }
+
+  Future<void> _updateAll() async {
+    setState(() => _busy = true);
+    final count = await _manager.updateAll();
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showAppMessage(
+      context,
+      count == 0 ? 'Nothing to update.' : '$count extension${count == 1 ? '' : 's'} updated.',
+      tone: count == 0 ? AppMessageTone.neutral : AppMessageTone.success,
+    );
+  }
+
+  Future<void> _openUrl(String url) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return;
+    try {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {}
+  }
+
+  void _showPluginDetails(ExtensionPlugin plugin) {
+    final installed = _manager.installed.firstWhere(
+      (e) => e.internalName == plugin.internalName,
+      orElse: () => InstalledExtension(internalName: '', name: '', version: 0, path: ''),
+    );
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) {
+        final scheme = Theme.of(ctx).colorScheme;
+        final note = TextStyle(fontSize: 12, color: scheme.onSurfaceVariant, height: 1.4);
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(plugin.name, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900)),
+              const SizedBox(height: 4),
+              Text(
+                '${plugin.repoName.isEmpty ? 'CloudStream' : plugin.repoName} · v${plugin.version}'
+                '${plugin.language.isNotEmpty ? ' · ${plugin.language}' : ''}',
+                style: note,
+              ),
+              if (plugin.authors.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text('By ${plugin.authors.join(', ')}', style: note),
+              ],
+              if (plugin.description.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(plugin.description, style: const TextStyle(fontSize: 13, height: 1.45)),
+              ],
+              if (plugin.tvTypes.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Wrap(spacing: 6, runSpacing: 6, children: [
+                  for (final type in plugin.tvTypes)
+                    Chip(
+                      label: Text(type, style: const TextStyle(fontSize: 11)),
+                      visualDensity: VisualDensity.compact,
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                ]),
+              ],
+              const SizedBox(height: 12),
+              Row(children: [
+                if (plugin.repositoryUrl.isNotEmpty)
+                  TextButton.icon(
+                    onPressed: () => _openUrl(plugin.repositoryUrl),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                    label: const Text('Source'),
+                  ),
+                const Spacer(),
+                if (installed.internalName.isNotEmpty)
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _manager.uninstall(plugin.internalName);
+                    },
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                    label: const Text('Uninstall'),
+                  )
+                else
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      Navigator.pop(ctx);
+                      _install(plugin);
+                    },
+                    icon: const Icon(Icons.download_rounded, size: 16),
+                    label: const Text('Install'),
+                  ),
+              ]),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+
+  String? _filterRepo;
+
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final note = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
+    final filter = _filterRepo;
+    final available = filter == null ? _manager.available : _manager.available.where((p) => p.repoUrl == filter).toList();
+    final updates = _manager.available.where(_manager.hasUpdate).length;
+    var filterLabel = filter ?? '';
+    for (final repo in _manager.repos) {
+      if (repo.url == filter) {
+        filterLabel = repo.name.isEmpty ? repo.url : repo.name;
+        break;
+      }
+    }
     return AnimatedBuilder(
       animation: _manager,
       builder: (context, _) => Column(children: [
@@ -738,14 +870,16 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
           child: Column(children: [
             for (final repo in _manager.repos)
               ListTile(
+                selected: _filterRepo == repo.url,
                 contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.link_rounded),
+                leading: Icon(_filterRepo == repo.url ? Icons.filter_alt_rounded : Icons.link_rounded),
                 title: Text(repo.name.isEmpty ? repo.url : repo.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 14)),
                 subtitle: Text(repo.url, maxLines: 1, overflow: TextOverflow.ellipsis, style: note),
+                onTap: () => setState(() => _filterRepo = _filterRepo == repo.url ? null : repo.url),
                 trailing: IconButton(
-                  tooltip: 'Remove repository',
+                  tooltip: 'Remove repository and its extensions',
                   icon: const Icon(Icons.delete_outline_rounded),
-                  onPressed: () => _manager.removeRepo(repo.url),
+                  onPressed: () => _removeRepo(repo),
                 ),
               ),
             if (_manager.repos.isEmpty)
@@ -767,28 +901,49 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
         _SectionCard(
           title: 'Available extensions',
           child: Column(children: [
+            Row(children: [
+              Expanded(
+                child: Text(
+                  filter == null ? '${available.length} extensions' : '${available.length} in $filterLabel',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: note,
+                ),
+              ),
+              if (filter != null)
+                TextButton(onPressed: () => setState(() => _filterRepo = null), child: const Text('Clear')),
+              if (updates > 0)
+                TextButton.icon(
+                  onPressed: _busy ? null : _updateAll,
+                  icon: const Icon(Icons.system_update_alt_rounded, size: 16),
+                  label: Text('Update all ($updates)'),
+                ),
+            ]),
             if (_manager.loading) const Padding(padding: EdgeInsets.all(12), child: LinearProgressIndicator()),
-            if (!_manager.loading && _manager.available.isEmpty)
+            if (!_manager.loading && available.isEmpty)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Text(
                   _manager.repos.isEmpty
                       ? 'Add a CloudStream repository to list its extensions.'
-                      : 'No extensions found in the added repositories.',
+                      : filter != null
+                          ? 'No extensions in this repository.'
+                          : 'No extensions found in the added repositories.',
                   style: note,
                 ),
               ),
-            if (_manager.available.isNotEmpty)
+            if (available.isNotEmpty)
               SizedBox(
                 height: 420,
                 child: ListView.builder(
                   shrinkWrap: true,
-                  itemCount: _manager.available.length,
+                  itemCount: available.length,
                   itemBuilder: (context, index) {
-                    final plugin = _manager.available[index];
+                    final plugin = available[index];
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: const Icon(Icons.extension_outlined),
+                      onTap: () => _showPluginDetails(plugin),
                       title: Text(plugin.name, style: const TextStyle(fontSize: 14)),
                       subtitle: Text(
                         [

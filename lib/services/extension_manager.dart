@@ -55,6 +55,8 @@ class ExtensionPlugin {
   final String iconUrl;
   final String repositoryUrl;
   final String repoName;
+  final String repoUrl;
+  final int fileSize;
 
   const ExtensionPlugin({
     required this.internalName,
@@ -71,12 +73,14 @@ class ExtensionPlugin {
     this.iconUrl = '',
     this.repositoryUrl = '',
     this.repoName = '',
+    this.repoUrl = '',
+    this.fileSize = 0,
   });
 
   /// `status`: 0 down, 1 working, 2 slow, 3 beta only.
   bool get working => status == 1 || status == 3;
 
-  factory ExtensionPlugin.fromJson(Map j, {String repoName = ''}) => ExtensionPlugin(
+  factory ExtensionPlugin.fromJson(Map j, {String repoName = '', String repoUrl = ''}) => ExtensionPlugin(
         internalName: (j['internalName'] ?? '').toString(),
         name: (j['name'] ?? '').toString(),
         version: int.tryParse((j['version'] ?? 0).toString()) ?? 0,
@@ -91,6 +95,8 @@ class ExtensionPlugin {
         iconUrl: (j['iconUrl'] ?? '').toString(),
         repositoryUrl: (j['repositoryUrl'] ?? '').toString(),
         repoName: repoName,
+        repoUrl: repoUrl,
+        fileSize: int.tryParse((j['fileSize'] ?? 0).toString()) ?? 0,
       );
 }
 
@@ -105,6 +111,7 @@ class InstalledExtension {
   final List<String> tvTypes;
   final String language;
   final bool enabled;
+  final String repoUrl;
 
   const InstalledExtension({
     required this.internalName,
@@ -116,6 +123,7 @@ class InstalledExtension {
     this.tvTypes = const [],
     this.language = '',
     this.enabled = true,
+    this.repoUrl = '',
   });
 
   InstalledExtension copyWith({bool? enabled}) => InstalledExtension(
@@ -128,6 +136,7 @@ class InstalledExtension {
         tvTypes: tvTypes,
         language: language,
         enabled: enabled ?? this.enabled,
+        repoUrl: repoUrl,
       );
 
   Map<String, dynamic> toJson() => {
@@ -140,6 +149,7 @@ class InstalledExtension {
         'tvTypes': tvTypes,
         'language': language,
         'enabled': enabled,
+        'repoUrl': repoUrl,
       };
 
   factory InstalledExtension.fromJson(Map<String, dynamic> j) => InstalledExtension(
@@ -152,6 +162,7 @@ class InstalledExtension {
         tvTypes: (j['tvTypes'] as List? ?? const []).map((e) => e.toString()).toList(),
         language: j['language'] as String? ?? '',
         enabled: j['enabled'] as bool? ?? true,
+        repoUrl: j['repoUrl'] as String? ?? '',
       );
 }
 
@@ -292,6 +303,11 @@ class ExtensionManager extends ChangeNotifier {
   Future<void> removeRepo(String url) async {
     _repos.removeWhere((r) => r.url == url);
     await _saveRepos();
+    // CloudStream deletes a repository's plugins together with the
+    // repository, so an orphaned extension cannot keep pointing at it.
+    for (final ext in _installed.values.where((e) => e.repoUrl == url).toList()) {
+      await uninstall(ext.internalName);
+    }
     await refresh();
   }
 
@@ -374,7 +390,7 @@ class ExtensionManager extends ChangeNotifier {
             }
           }
           for (final e in (entries ?? const []).whereType<Map>()) {
-            final plugin = ExtensionPlugin.fromJson(e, repoName: repo.name);
+            final plugin = ExtensionPlugin.fromJson(e, repoName: repo.name, repoUrl: repo.url);
             if (plugin.internalName.isEmpty || !plugin.url.startsWith('http')) continue;
             final old = byName[plugin.internalName];
             if (old == null || plugin.version > old.version) byName[plugin.internalName] = plugin;
@@ -397,6 +413,15 @@ class ExtensionManager extends ChangeNotifier {
   bool hasUpdate(ExtensionPlugin p) {
     final current = _installed[p.internalName];
     return current != null && p.version > current.version;
+  }
+
+  /// Downloads every available update in one run (CloudStream's update all).
+  Future<int> updateAll() async {
+    var count = 0;
+    for (final plugin in _available.where(hasUpdate).toList()) {
+      if (await install(plugin)) count++;
+    }
+    return count;
   }
 
   Future<bool> install(ExtensionPlugin p) async {
@@ -433,6 +458,7 @@ class ExtensionManager extends ChangeNotifier {
         tvTypes: p.tvTypes,
         language: p.language,
         enabled: previous?.enabled ?? true,
+        repoUrl: p.repoUrl,
       );
       await _saveInstalled();
       notifyListeners();
