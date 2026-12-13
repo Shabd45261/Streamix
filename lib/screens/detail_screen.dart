@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../app_state.dart';
 import '../models.dart';
 import '../player_session.dart';
 import '../services/castle.dart';
@@ -54,21 +55,50 @@ class _DetailScreenState extends State<DetailScreen> {
 
   Future<void> _play({EpisodeItem? episode}) async {
     final session = context.read<PlayerSession>();
+    final app = context.read<AppState>();
+    // Resume exactly where the title (or the last watched episode) stopped.
+    final saved = app.progressFor(item.id);
+    var target = episode;
+    if (item.type == 'series' && target == null) {
+      target = item.episodes.isNotEmpty ? item.episodes.first : null;
+    }
+    Duration? startAt;
+    if (saved != null && !saved.finished) {
+      if (item.type == 'series') {
+        if (target == null) {
+          for (final e in item.episodes) {
+            if (e.season == saved.season && e.episode == saved.episode) {
+              target = e;
+              break;
+            }
+          }
+        }
+        if (target != null &&
+            target.season == saved.season &&
+            target.episode == saved.episode &&
+            saved.positionMs > 5000) {
+          startAt = Duration(milliseconds: saved.positionMs);
+        }
+      } else if (saved.positionMs > 5000) {
+        startAt = Duration(milliseconds: saved.positionMs);
+      }
+    }
+    final chosen = target;
     showModalBottomSheet(
       context: context,
       backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (sheetCtx) => StreamPickerSheet(
-        title: episode == null ? 'Select stream' : 'S${episode.season}E${episode.episode} ? Select stream',
-        loader: () => CastleService.streams(item, episode: episode),
+        title: chosen == null ? 'Select stream' : 'S${chosen.season}E${chosen.episode} ? Select stream',
+        loader: () => CastleService.streams(item, episode: chosen),
         onPick: (option, all) async {
           Navigator.pop(sheetCtx);
-          await session.open(item, option.url, headers: option.headers, qualities: all, episode: episode);
+          await session.open(item, option.url, headers: option.headers, qualities: all, episode: chosen, startAt: startAt);
           if (mounted) {
             Navigator.of(context).push(MaterialPageRoute(
               builder: (_) => PlayerScreen(
                 series: item.type == 'series' ? item : null,
-                currentEpisode: episode,
+                currentEpisode: chosen,
               ),
             ));
           }
