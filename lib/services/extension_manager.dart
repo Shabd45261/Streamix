@@ -169,15 +169,44 @@ class ExtensionManager extends ChangeNotifier {
   static const _reposKey = 'ext_repos';
   static const _installedKey = 'ext_installed';
 
-  /// Community shortcodes for the most common repositories. Anything else can
-  /// be pasted as a full URL.
+  /// Community shortcodes for the maintained repositories (the same list the
+  /// CloudStream wiki documents). Anything else can be pasted as a full URL.
   static const shortcodes = <String, String>{
     'cspr': 'https://raw.githubusercontent.com/recloudstream/extensions/master/repo.json',
     'megarepo': 'https://raw.githubusercontent.com/self-similarity/MegaRepo/builds/repo.json',
     'csx': 'https://raw.githubusercontent.com/SaurabhKaperwan/CSX/builds/CS.json',
     'raghav766': 'https://raw.githubusercontent.com/KSHITIJ8473/raghav/builds/repo.json',
-    'storm': 'https://raw.githubusercontent.com/Stormunbother12/storm-extensions/builds/repo.json',
+    'eclp1': 'https://cs.eclipsia.dpdns.org/repo.json',
+    'indflix': 'https://raw.githubusercontent.com/dipender98/Indflix/builds/repo.json',
+    'cloudx': 'https://raw.githubusercontent.com/Asm0d3usX/CloudX/builds/repo.json',
+    'gior': 'https://raw.githubusercontent.com/doGior/doGiorsHadEnough/refs/heads/builds/repo.json',
+    'cskarma': 'https://raw.githubusercontent.com/Kraptor123/cs-Karma/refs/heads/master/repo.json',
+    'strr': 'https://raw.githubusercontent.com/redblacker8/storm-ext/refs/heads/builds/repo.json',
+    'reflex1337': 'https://raw.githubusercontent.com/Reflex755/ReflexRepo/refs/heads/builds/repo.json',
+    'flummox': 'https://raw.githubusercontent.com/FlummoxGamer/FLUMMOX-Repo/builds/repo.json',
+    'luna712': 'https://raw.githubusercontent.com/Luna712/Luna712-CloudStream-Extensions/28885d17ceb7f24782b732b6056085c14c1fd027/repo.json',
+    'redowan': 'https://raw.githubusercontent.com/redowan99/Redowan-CloudStream/master/repo.json',
+    'arb': 'https://raw.githubusercontent.com/Abodabodd/re-3arabi/refs/heads/main/repo',
+    'iq3': 'https://raw.githubusercontent.com/mo7AmMeD64/cs-ar/main/repo/repo.json',
+    'mehdigm': 'https://raw.githubusercontent.com/mehdigm4life/mehdigm-stream/main/Mehdi.json',
+    'cartoony': 'https://raw.githubusercontent.com/med1245/cartoonyrepo/builds/repo.json',
+    'frpr': 'https://raw.githubusercontent.com/yorik100/Cloudstream/refs/heads/builds/repo.json',
+    'gpr': 'https://raw.githubusercontent.com/Bnyro/GermanProviders/refs/heads/master/repo.json',
+    'diegon7': 'https://pastebin.com/raw/qndZtL6D',
+    'cakes': 'https://codeberg.org/CakesTwix/cloudstream-extensions-uk/raw/branch/master/repo.json',
+    'lietrepo': 'https://raw.githubusercontent.com/lawlietbr/lietrepo/refs/heads/main/builds/repo.json',
+    'anicompat': 'https://raw.githubusercontent.com/CranberrySoup/AniyomiCompatExtension/master/repo.json',
+    'phisherrepo': 'https://raw.githubusercontent.com/phisher98/cloudstream-extensions-phisher/refs/heads/builds/repo.json',
+    'cncv': 'https://raw.githubusercontent.com/NivinCNC/CNCVerse-Cloud-Stream-Extension/refs/heads/builds/CNC.json',
+    'saim': 'https://raw.githubusercontent.com/saimuelbr/saimuelrepo/refs/heads/main/builds/repo.json',
+    'viet': 'https://gitlab.com/tearrs/cloudstream-vietnamese/-/raw/main/repo.json',
+    'desi': 'https://raw.githubusercontent.com/Faisal0786/Desi/main/repo.json',
+    'csgames': 'https://raw.githubusercontent.com/errorcode26/Ayu-CloudStream-Games/builds/repo.json',
+    'plavio': 'https://raw.githubusercontent.com/kotlinsyd/plaviohd/builds/repo.json',
+    'bigbullapp': 'https://raw.githubusercontent.com/F0Rextasy/bigbullapp-cs/refs/heads/master/repo.json',
   };
+
+  static const _ua = 'Streamix/1.1.1 (Flutter; CloudStream extension manager)';
 
   final List<ExtensionRepo> _repos = [];
   final Map<String, InstalledExtension> _installed = {};
@@ -231,7 +260,7 @@ class ExtensionManager extends ChangeNotifier {
   Future<bool> addRepo(String input) async {
     final url = resolve(input);
     if (url.isEmpty || !url.startsWith('http')) {
-      _error = 'Paste a repository link or a shortcode.';
+      _error = 'Unknown shortcode. Paste the repository URL instead.';
       notifyListeners();
       return false;
     }
@@ -240,9 +269,9 @@ class ExtensionManager extends ChangeNotifier {
       notifyListeners();
       return false;
     }
-    final repo = await _fetchRepo(url);
+    final (repo, error) = await _fetchRepo(url);
     if (repo == null) {
-      _error = 'Could not read a CloudStream repository at that address.';
+      _error = error ?? 'Could not read a CloudStream repository at that address.';
       notifyListeners();
       return false;
     }
@@ -258,28 +287,43 @@ class ExtensionManager extends ChangeNotifier {
     await refresh();
   }
 
-  Future<ExtensionRepo?> _fetchRepo(String url) async {
+  Future<(ExtensionRepo?, String?)> _fetchRepo(String url) async {
     try {
-      final res = await http.get(Uri.parse(url)).timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) return null;
+      final res = await http
+          .get(Uri.parse(url), headers: const {'User-Agent': _ua})
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) {
+        return (null, 'The repository answered HTTP ${res.statusCode}.');
+      }
       final data = jsonDecode(res.body);
-      if (data is! Map) return null;
+      // A plugin list pasted directly (array, or {plugins: [...]}) is a
+      // valid repository too: it is the same document the repo points to.
+      if (data is List || (data is Map && data['plugins'] is List)) {
+        return (ExtensionRepo(url: url, name: Uri.parse(url).host, pluginLists: [url]), null);
+      }
+      if (data is! Map) return (null, 'That link is not a CloudStream repository.');
       final manifest = (data['manifestVersion'] as num?)?.toInt() ?? 1;
-      if (manifest > 1) return null;
+      if (manifest > 1) {
+        return (null, 'This repository needs a newer manifest (v$manifest) than this app supports.');
+      }
       final lists = (data['pluginLists'] as List? ?? const [])
           .map((e) => e.toString())
           .where((e) => e.startsWith('http'))
           .toList();
-      if (lists.isEmpty) return null;
-      return ExtensionRepo(
-        url: url,
-        name: (data['name'] ?? url).toString(),
-        description: (data['description'] ?? '').toString(),
-        iconUrl: (data['iconUrl'] ?? '').toString(),
-        pluginLists: lists,
+      if (lists.isEmpty) return (null, 'The repository has no plugin lists.');
+      return (
+        ExtensionRepo(
+          url: url,
+          name: (data['name'] ?? url).toString(),
+          description: (data['description'] ?? '').toString(),
+          iconUrl: (data['iconUrl'] ?? '').toString(),
+          pluginLists: lists,
+        ),
+        null
       );
-    } catch (_) {
-      return null;
+    } catch (e) {
+      final reason = e.toString().split('\n').first;
+      return (null, 'Could not download the repository: $reason');
     }
   }
 
@@ -293,11 +337,19 @@ class ExtensionManager extends ChangeNotifier {
     _error = null;
     notifyListeners();
     final byName = <String, ExtensionPlugin>{};
+    var lists = 0;
+    var failed = 0;
     for (final repo in _repos) {
       for (final listUrl in repo.pluginLists) {
+        lists++;
         try {
-          final res = await http.get(Uri.parse(listUrl)).timeout(const Duration(seconds: 20));
-          if (res.statusCode != 200) continue;
+          final res = await http
+              .get(Uri.parse(listUrl), headers: const {'User-Agent': _ua})
+              .timeout(const Duration(seconds: 20));
+          if (res.statusCode != 200) {
+            failed++;
+            continue;
+          }
           final data = jsonDecode(res.body);
           List? entries;
           if (data is List) {
@@ -319,8 +371,13 @@ class ExtensionManager extends ChangeNotifier {
             final old = byName[plugin.internalName];
             if (old == null || plugin.version > old.version) byName[plugin.internalName] = plugin;
           }
-        } catch (_) {}
+        } catch (_) {
+          failed++;
+        }
       }
+    }
+    if (lists > 0 && failed == lists && byName.isEmpty) {
+      _error = 'Could not load any plugin list. Check the connection or the repository URL.';
     }
     _available = byName.values.toList()..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     _loading = false;

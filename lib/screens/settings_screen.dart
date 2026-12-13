@@ -778,26 +778,36 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                   style: note,
                 ),
               ),
-            for (final plugin in _manager.available)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.extension_outlined),
-                title: Text(plugin.name, style: const TextStyle(fontSize: 14)),
-                subtitle: Text(
-                  [
-                    if (plugin.authors.isNotEmpty) plugin.authors.join(', '),
-                    'v${plugin.version}',
-                    if (plugin.tvTypes.isNotEmpty) plugin.tvTypes.take(3).join(' / '),
-                  ].join(' · '),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: note,
+            if (_manager.available.isNotEmpty)
+              SizedBox(
+                height: 420,
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: _manager.available.length,
+                  itemBuilder: (context, index) {
+                    final plugin = _manager.available[index];
+                    return ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.extension_outlined),
+                      title: Text(plugin.name, style: const TextStyle(fontSize: 14)),
+                      subtitle: Text(
+                        [
+                          if (plugin.authors.isNotEmpty) plugin.authors.join(', '),
+                          'v${plugin.version}',
+                          if (plugin.tvTypes.isNotEmpty) plugin.tvTypes.take(3).join(' / '),
+                        ].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: note,
+                      ),
+                      trailing: _manager.hasUpdate(plugin)
+                          ? FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Update'))
+                          : _manager.isInstalled(plugin)
+                              ? const Icon(Icons.check_circle_outline)
+                              : FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Install')),
+                    );
+                  },
                 ),
-                trailing: _manager.hasUpdate(plugin)
-                    ? FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Update'))
-                    : _manager.isInstalled(plugin)
-                        ? const Icon(Icons.check_circle_outline)
-                        : FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Install')),
               ),
           ]),
         ),
