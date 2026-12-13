@@ -246,10 +246,18 @@ class ExtensionManager extends ChangeNotifier {
     if (_repos.isNotEmpty) await refresh();
   }
 
-  /// Accepts a full repo URL, a bare host/path or a known shortcode.
+  /// Accepts a full repo URL, a bare host/path, a known shortcode or a
+  /// `cloudstreamrepo://` install link.
   String resolve(String input) {
-    final value = input.trim();
+    var value = input.trim();
     if (value.isEmpty) return '';
+    // CloudStream install links: cloudstreamrepo://<repo url without scheme>
+    const scheme = 'cloudstreamrepo://';
+    if (value.toLowerCase().startsWith(scheme)) {
+      value = value.substring(scheme.length);
+      if (value.startsWith('http://') || value.startsWith('https://')) return value;
+      return 'https://$value';
+    }
     final short = shortcodes[value.toLowerCase()];
     if (short != null) return short;
     if (value.startsWith('http://') || value.startsWith('https://')) return value;

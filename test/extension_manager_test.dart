@@ -22,6 +22,17 @@ void main() {
     test('ignores blank input', () {
       expect(ExtensionManager.instance.resolve('   '), '');
     });
+
+    test('expands cloudstreamrepo install links', () {
+      expect(
+        ExtensionManager.instance.resolve('cloudstreamrepo://raw.githubusercontent.com/self-similarity/MegaRepo/builds/repo.json'),
+        'https://raw.githubusercontent.com/self-similarity/MegaRepo/builds/repo.json',
+      );
+      expect(
+        ExtensionManager.instance.resolve('cloudstreamrepo://https://example.com/repo.json'),
+        'https://example.com/repo.json',
+      );
+    });
   });
 
   group('repository models', () {
