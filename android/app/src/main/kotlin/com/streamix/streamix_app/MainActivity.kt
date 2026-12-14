@@ -4,16 +4,19 @@ import android.app.PictureInPictureParams
 import android.content.Context
 import android.media.AudioManager
 import android.os.Build
+import android.util.Log
 import android.util.Rational
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.launch
 
 class MainActivity : FlutterActivity() {
     private var pipEnabled = false
     private var pipAspect: Rational = Rational(16, 9)
     private var channel: MethodChannel? = null
+    private var extensionHost: ExtensionHost? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -101,6 +104,48 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 else -> result.notImplemented()
+            }
+        }
+        registerExtensionChannel(flutterEngine)
+    }
+
+    /// CloudStream extensions run in-process through ExtensionHost; this
+    /// channel is the only bridge the Flutter side uses to reach them.
+    private fun registerExtensionChannel(flutterEngine: FlutterEngine) {
+        val host = ExtensionHost(this)
+        extensionHost = host
+        val extensions = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "streamix/extensions")
+        extensions.setMethodCallHandler { call, result ->
+            val args = call.arguments as? Map<*, *>
+            fun str(key: String): String = args?.get(key)?.toString() ?: ""
+            fun page(): Int = (args?.get("page") as? Number)?.toInt() ?: 1
+            val wrapped = object : ExtensionHost.MethodChannelResult {
+                override fun success(value: Any?) = result.success(value)
+                override fun error(code: String, message: String?, details: Any?) = result.error(code, message, details)
+            }
+            val task: (suspend () -> Any?)? = when (call.method) {
+                "loadExtension" -> ({ host.loadExtension(str("path")) })
+                "unloadExtension" -> ({ host.unloadExtension(str("path")) })
+                "listProviders" -> ({ host.listProviders() })
+                "loadedExtensions" -> ({ host.loadedExtensions() })
+                "getHome" -> ({ host.getHome(str("apiName"), page()) })
+                "search" -> ({ host.search(str("apiName"), str("query"), page()) })
+                "load" -> ({ host.load(str("apiName"), str("url")) })
+                "loadLinks" -> ({ host.loadLinks(str("apiName"), str("url"), str("data")) })
+                else -> null
+            }
+            if (task == null) {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            host.scope.launch {
+                try {
+                    val value = task()
+                    host.postResult(wrapped, value)
+                } catch (t: Throwable) {
+                    Log.e(ExtensionHost.TAG, "Channel ${call.method} failed", t)
+                    host.postError(wrapped, "extension_error", t.message ?: t.javaClass.name, t)
+                }
             }
         }
     }

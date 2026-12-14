@@ -11,6 +11,7 @@ import '../screens/player_screen.dart';
 import '../watch/watch_page.dart';
 import '../services/castle.dart';
 import '../services/pornhat.dart';
+import '../services/provider_registry.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
 import 'common.dart';
@@ -104,7 +105,10 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
         }
         }
       } else {
-        final streams = await CastleService.streams(item, episode: episode);
+        final extension = ProviderRegistry.instance.providerFromSource(item.source);
+        final streams = extension != null
+            ? await ProviderRegistry.instance.loadLinks(extension, item.id, episode?.data ?? item.streamUrl)
+            : await CastleService.streams(item, episode: episode);
         if (streams.isNotEmpty) {
           url = streams.first.url;
           headers = streams.first.headers;

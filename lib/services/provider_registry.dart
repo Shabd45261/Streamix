@@ -1,0 +1,499 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../app_state.dart';
+import '../models.dart';
+import 'extension_manager.dart';
+
+/// One provider (a site) registered by a loaded CloudStream extension.
+class ExtensionProvider {
+  final String apiName;
+  final String mainUrl;
+  final String lang;
+  final bool hasMainPage;
+  final String plugin;
+
+  const ExtensionProvider({
+    required this.apiName,
+    this.mainUrl = '',
+    this.lang = '',
+    this.hasMainPage = false,
+    this.plugin = '',
+  });
+
+  factory ExtensionProvider.fromJson(Map<String, dynamic> j) => ExtensionProvider(
+        apiName: (j['name'] ?? '').toString(),
+        mainUrl: (j['mainUrl'] ?? '').toString(),
+        lang: (j['lang'] ?? '').toString(),
+        hasMainPage: j['hasMainPage'] == true,
+        plugin: (j['plugin'] ?? '').toString(),
+      );
+}
+
+/// A row returned by an extension's home page.
+class ExtensionHomeRow {
+  final String name;
+  final List<MediaItem> items;
+  const ExtensionHomeRow(this.name, this.items);
+}
+
+/// A selectable content source: the profile's built-in scrapers or one
+/// CloudStream extension provider.
+class ProviderOption {
+  final String id;
+  final String name;
+  final String subtitle;
+  final bool isExtension;
+  const ProviderOption({
+    required this.id,
+    required this.name,
+    this.subtitle = '',
+    this.isExtension = false,
+  });
+}
+
+/// Diagnostics switch: on in debug builds and in builds started with
+/// `--dart-define=EXTENSION_DEBUG=true` (used to exercise extensions on a
+/// release install without a debug kernel blob).
+const bool _extensionDebug = bool.fromEnvironment('EXTENSION_DEBUG', defaultValue: kDebugMode);
+
+/// Bridges the CloudStream extension runtime on Android (`streamix/extensions`
+/// MethodChannel) to the rest of the app.
+///
+/// Every profile has one active provider; when it is an extension, home,
+/// search, detail and stream loading try it first and fall back to the
+/// profile's built-in scrapers when it is unavailable or yields nothing.
+class ProviderRegistry extends ChangeNotifier {
+  ProviderRegistry._();
+  static final ProviderRegistry instance = ProviderRegistry._();
+
+  static const _channel = MethodChannel('streamix/extensions');
+  static const _activePrefix = 'provider_';
+
+  static bool get supported => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  final List<ExtensionProvider> _extensions = [];
+  final Map<String, String> _loadedPaths = {}; // cs3 path -> plugin name
+  final Map<ProfileType, String?> _active = {for (final p in ProfileType.values) p: null};
+  final Map<ProfileType, String?> _pendingActive = {};
+  final Map<String, String> _pluginErrors = {};
+  final Set<String> _loadingPaths = {};
+
+  Future<void>? _loading;
+  String _installedSignature = '';
+  bool _managerListening = false;
+  bool _initializing = false;
+
+  List<ExtensionProvider> get extensions => List.unmodifiable(_extensions);
+  Map<String, String> get pluginErrors => Map.unmodifiable(_pluginErrors);
+  bool get isAndroidRuntime => supported;
+
+  /// The built-in scraper label for a profile.
+  static String defaultName(ProfileType profile) => switch (profile) {
+        ProfileType.movies => 'Castle',
+        ProfileType.adult => 'PornHat',
+        ProfileType.youtube => 'YouTube',
+      };
+
+  /// The active extension provider for [profile], or null when the profile
+  /// uses its built-in scrapers (or the selected one is no longer loaded).
+  ExtensionProvider? activeProvider(ProfileType profile) {
+    final name = _active[profile];
+    if (name == null) return null;
+    for (final p in _extensions) {
+      if (p.apiName == name) return p;
+    }
+    return null;
+  }
+
+  /// Provider resolved from a [MediaItem.source] tag (`ext:<apiName>`).
+  ExtensionProvider? providerFromSource(String source) {
+    if (!source.startsWith('ext:')) return null;
+    final name = source.substring(4);
+    for (final p in _extensions) {
+      if (p.apiName == name) return p;
+    }
+    return null;
+  }
+
+  String activeName(ProfileType profile) => activeProvider(profile)?.apiName ?? defaultName(profile);
+
+  List<ProviderOption> optionsFor(ProfileType profile) {
+    return [
+      ProviderOption(id: '', name: defaultName(profile), subtitle: 'Built-in'),
+      for (final p in _extensions)
+        ProviderOption(
+          id: p.apiName,
+          name: p.apiName,
+          subtitle: p.mainUrl.isNotEmpty ? p.mainUrl : p.plugin,
+          isExtension: true,
+        ),
+    ];
+  }
+
+  /// Loads every installed, enabled extension once and restores the active
+  /// provider per profile. Safe to await repeatedly; the work happens once.
+  Future<void> ensureLoaded() => _loading ??= _load().whenComplete(() {
+        // Keep successful results cached; retry after a real failure.
+        if (_extensions.isEmpty && _loadedPaths.isEmpty) _loading = null;
+      });
+
+  Future<void> _load() async {
+    if (!supported) return;
+    _initializing = true;
+    try {
+      final manager = ExtensionManager.instance;
+      if (!_managerListening) {
+        _managerListening = true;
+        manager.addListener(_onManagerChanged);
+      }
+      await manager.loadCached();
+      final prefs = await SharedPreferences.getInstance();
+      for (final profile in ProfileType.values) {
+        _active[profile] = prefs.getString('$_activePrefix${profile.name}');
+      }
+      await _syncInstalled(manager.installed.where((e) => e.enabled).toList());
+    } finally {
+      _initializing = false;
+    }
+  }
+
+  void _onManagerChanged() {
+    if (!supported || _initializing) return;
+    final enabled = ExtensionManager.instance.installed.where((e) => e.enabled).toList();
+    final signature = enabled.map((e) => '${e.path}:${e.version}').join('|');
+    if (signature == _installedSignature) return;
+    _installedSignature = signature;
+    _syncInstalled(enabled).catchError((Object e) => debugPrint('[providers] sync failed: $e'));
+  }
+
+  Future<void> _syncInstalled(List<InstalledExtension> enabled) async {
+    final wanted = {for (final e in enabled) e.path: e};
+    for (final path in _loadedPaths.keys.where((p) => !wanted.containsKey(p)).toList()) {
+      await _unloadPath(path);
+    }
+    for (final entry in wanted.entries) {
+      if (_loadedPaths.containsKey(entry.key)) continue;
+      await _loadPath(entry.key);
+    }
+    _installedSignature = enabled.map((e) => '${e.path}:${e.version}').join('|');
+    await _refreshProviders();
+  }
+
+  Future<bool> _loadPath(String path) async {
+    if (_loadedPaths.containsKey(path)) return true;
+    if (!_loadingPaths.add(path)) return false;
+    try {
+      final res = await _channel.invokeMethod<Map>('loadExtension', {'path': path});
+      final ok = res?['ok'] == true;
+      if (ok) {
+        _loadedPaths[path] = (res?['name'] ?? '').toString();
+        _pluginErrors.remove(path);
+        debugPrint('[providers] loaded ${res?['name']} v${res?['version']} (${res?['providers']} providers) from $path');
+      } else {
+        _pluginErrors[path] = (res?['error'] ?? 'load failed').toString();
+        debugPrint('[providers] failed $path: ${_pluginErrors[path]}');
+      }
+      return ok;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException catch (e) {
+      _pluginErrors[path] = e.message ?? e.code;
+      debugPrint('[providers] failed $path: $e');
+      return false;
+    } catch (e) {
+      _pluginErrors[path] = '$e';
+      debugPrint('[providers] failed $path: $e');
+      return false;
+    } finally {
+      _loadingPaths.remove(path);
+    }
+  }
+
+  Future<void> _unloadPath(String path) async {
+    _loadedPaths.remove(path);
+    try {
+      await _channel.invokeMethod<Map>('unloadExtension', {'path': path});
+    } catch (_) {}
+  }
+
+  Future<void> _refreshProviders() async {
+    if (_loadedPaths.isEmpty) {
+      _extensions.clear();
+      notifyListeners();
+      return;
+    }
+    try {
+      final list = await _channel.invokeMethod<List>('listProviders') ?? const [];
+      _extensions
+        ..clear()
+        ..addAll(list
+            .whereType<Map>()
+            .map((e) => ExtensionProvider.fromJson(Map<String, dynamic>.from(e)))
+            .where((p) => p.apiName.isNotEmpty));
+      debugPrint('[providers] available: ${_extensions.map((e) => e.apiName).join(', ')}');
+    } catch (e) {
+      debugPrint('[providers] listProviders failed: $e');
+    }
+    // A pending selection becomes active once its provider appears.
+    for (final entry in _pendingActive.entries.toList()) {
+      final name = entry.value;
+      if (name == null || _extensions.any((p) => p.apiName == name)) {
+        _active[entry.key] = name;
+        _pendingActive.remove(entry.key);
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> setActive(ProfileType profile, String? apiName) async {
+    if (apiName == null || apiName.isEmpty) {
+      _active[profile] = null;
+    } else if (_extensions.any((p) => p.apiName == apiName)) {
+      _active[profile] = apiName;
+    } else {
+      _pendingActive[profile] = apiName;
+      _active[profile] = null;
+    }
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (apiName == null || apiName.isEmpty) {
+        await prefs.remove('$_activePrefix${profile.name}');
+      } else {
+        await prefs.setString('$_activePrefix${profile.name}', apiName);
+      }
+    } catch (_) {}
+  }
+
+  // ----------------------------------------------------------- debug helpers
+
+  /// Debug builds load .cs3 files pushed to
+  /// `Android/data/<app>/files/extensions` so the runtime can be exercised
+  /// without walking the whole settings UI. No-op on other platforms.
+  Future<void> debugLoadExternalExtensions() async {
+    if (!supported || !_extensionDebug) return;
+    try {
+      final dir = await getExternalStorageDirectory();
+      if (dir == null) return;
+      final extensions = Directory('${dir.path}${Platform.pathSeparator}extensions');
+      if (!await extensions.exists()) return;
+      for (final file in extensions.listSync().whereType<File>()) {
+        if (!file.path.endsWith('.cs3') && !file.path.endsWith('.zip')) continue;
+        await _loadPath(file.path);
+      }
+      await _refreshProviders();
+    } catch (e) {
+      debugPrint('[providers] debug load failed: $e');
+    }
+  }
+
+  /// Runs one home call and prints the result; used by the device check.
+  Future<void> debugProbe(ExtensionProvider provider) async {
+    final rows = await getHome(provider, 1);
+    debugPrint('[providers] probe ${provider.apiName}: ${rows.length} rows, '
+        '${rows.fold<int>(0, (n, r) => n + r.items.length)} items');
+    for (final row in rows.take(3)) {
+      debugPrint('[providers]   ${row.name}: ${row.items.take(3).map((e) => e.title).join(' | ')}');
+    }
+  }
+
+  /// Debug-only end-to-end check on a real device: loads the .cs3 files
+  /// pushed to the external extensions folder, then walks
+  /// home -> search -> detail -> links for each provider and logs every step.
+  Future<void> debugBootstrap() async {
+    await debugLoadExternalExtensions();
+    // Every extension is loaded (see the log lines above); only the first
+    // two are probed so a dead site cannot stall the device check.
+    for (final provider in _extensions.take(2)) {
+      debugPrint('[providers] === ${provider.apiName} (${provider.mainUrl})');
+      final rows = await getHome(provider, 1);
+      final count = rows.fold<int>(0, (n, r) => n + r.items.length);
+      debugPrint('[providers] home: ${rows.length} rows, $count items');
+      final found = await search(provider, 'love');
+      debugPrint('[providers] search "love": ${found.length} items'
+          '${found.isNotEmpty ? ' first="${found.first.title}"' : ''}');
+      if (rows.isEmpty) continue;
+      MediaItem? detail;
+      var detailUrl = '';
+      for (final item in rows.expand((r) => r.items).take(4)) {
+        debugPrint('[providers] try: "${item.title}" ${item.id}');
+        detail = await load(provider, item.id);
+        if (detail != null) {
+          detailUrl = item.id;
+          break;
+        }
+      }
+      final loaded = detail;
+      if (loaded == null) {
+        debugPrint('[providers] no loadable item');
+        continue;
+      }
+      debugPrint('[providers] detail: "${loaded.title}" episodes=${loaded.episodes.length} data="${loaded.streamUrl}"');
+      final data = loaded.episodes.isNotEmpty ? loaded.episodes.first.data : loaded.streamUrl;
+      final links = await loadLinks(provider, detailUrl, data);
+      debugPrint('[providers] links: ${links.length} ${links.take(2).map((e) => '${e.label} ${e.url}').toList()}');
+    }
+  }
+
+  // ------------------------------------------------------------- data calls
+
+  Future<List<ExtensionHomeRow>> getHome(ExtensionProvider provider, int page) async {
+    try {
+      final res = await _channel.invokeMethod<Map>('getHome', {'apiName': provider.apiName, 'page': page});
+      final rows = <ExtensionHomeRow>[];
+      for (final row in (res?['items'] as List? ?? const []).whereType<Map>()) {
+        final items = (row['items'] as List? ?? const [])
+            .whereType<Map>()
+            .map((e) => mediaFromSearch(Map<String, dynamic>.from(e), provider.apiName))
+            .where((e) => e.id.isNotEmpty)
+            .toList();
+        if (items.isNotEmpty) rows.add(ExtensionHomeRow((row['name'] ?? '').toString(), items));
+      }
+      return rows;
+    } catch (e) {
+      debugPrint('[providers] getHome(${provider.apiName}) failed: $e');
+      return const [];
+    }
+  }
+
+  Future<List<MediaItem>> search(ExtensionProvider provider, String query) async {
+    try {
+      final res = await _channel.invokeMethod<Map>('search', {
+        'apiName': provider.apiName,
+        'query': query,
+        'page': 1,
+      });
+      return ((res?['items'] as List? ?? const []))
+          .whereType<Map>()
+          .map((e) => mediaFromSearch(Map<String, dynamic>.from(e), provider.apiName))
+          .where((e) => e.id.isNotEmpty)
+          .toList();
+    } catch (e) {
+      debugPrint('[providers] search(${provider.apiName}) failed: $e');
+      return const [];
+    }
+  }
+
+  /// Opens a detail page and returns it as a [MediaItem] carrying the
+  /// extension's episodes; null when the extension could not load it.
+  Future<MediaItem?> load(ExtensionProvider provider, String url) async {
+    try {
+      final res = await _channel.invokeMethod<Map>('load', {'apiName': provider.apiName, 'url': url});
+      if (res == null || res['name'] == null) return null;
+      final type = _mediaType((res['type'] ?? '').toString());
+      final episodes = (res['episodes'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => EpisodeItem(
+                id: (e['data'] ?? '').toString(),
+                title: (e['name'] ?? 'Episode').toString(),
+                season: (e['season'] as num?)?.toInt() ?? 1,
+                episode: (e['episode'] as num?)?.toInt() ?? 1,
+                thumbnail: (e['posterUrl'] ?? '').toString(),
+                description: (e['description'] ?? '').toString(),
+                data: (e['data'] ?? '').toString(),
+              ))
+          .where((e) => e.id.isNotEmpty)
+          .toList();
+      final score = (res['score'] ?? '').toString();
+      final isSeries = type == 'series';
+      // Movie-like pages carry their single playable payload in a pseudo
+      // episode; expose it as streamUrl so the player can call loadLinks.
+      final movieData = !isSeries && episodes.isNotEmpty ? episodes.first.id : '';
+      return MediaItem(
+        id: url,
+        title: (res['name'] ?? '').toString(),
+        poster: (res['posterUrl'] ?? '').toString(),
+        backdrop: (res['backgroundPosterUrl'] ?? res['posterUrl'] ?? '').toString(),
+        logo: (res['logoUrl'] ?? '').toString(),
+        type: type,
+        subtitle: (res['year'] ?? '').toString(),
+        description: (res['plot'] ?? '').toString(),
+        rating: score,
+        duration: (res['duration'] ?? '').toString(),
+        genres: (res['tags'] as List? ?? const []).map((e) => e.toString()).toList(),
+        streamUrl: isSeries ? '' : (movieData.isNotEmpty ? movieData : url),
+        episodes: isSeries ? episodes : const [],
+        source: 'ext:${provider.apiName}',
+      );
+    } catch (e) {
+      debugPrint('[providers] load(${provider.apiName}, $url) failed: $e');
+      return null;
+    }
+  }
+
+  Future<List<StreamOption>> loadLinks(ExtensionProvider provider, String url, String data) async {
+    try {
+      final res = await _channel.invokeMethod<Map>('loadLinks', {
+        'apiName': provider.apiName,
+        'url': url,
+        'data': data,
+      });
+      final out = <StreamOption>[];
+      final seen = <String>{};
+      for (final link in (res?['links'] as List? ?? const []).whereType<Map>()) {
+        final linkUrl = (link['url'] ?? '').toString();
+        if (!linkUrl.startsWith('http') || !seen.add(linkUrl)) continue;
+        final source = (link['source'] ?? '').toString();
+        final name = (link['name'] ?? '').toString();
+        final quality = (link['quality'] as num?)?.toInt() ?? 0;
+        final headers = <String, String>{};
+        final rawHeaders = link['headers'];
+        if (rawHeaders is Map) {
+          rawHeaders.forEach((k, v) => headers[k.toString()] = v.toString());
+        }
+        final referer = (link['referer'] ?? '').toString();
+        if (referer.isNotEmpty && !headers.keys.any((k) => k.toLowerCase() == 'referer')) {
+          headers['referer'] = referer;
+        }
+        out.add(StreamOption(
+          url: linkUrl,
+          label: [source, name].where((e) => e.isNotEmpty).join(' - '),
+          quality: quality,
+          headers: headers,
+        ));
+      }
+      out.sort((a, b) => b.quality.compareTo(a.quality));
+      return out;
+    } catch (e) {
+      debugPrint('[providers] loadLinks(${provider.apiName}) failed: $e');
+      return const [];
+    }
+  }
+
+  // -------------------------------------------------------------- converting
+
+  static String _mediaType(String tvType) {
+    switch (tvType) {
+      case 'TvSeries':
+      case 'Anime':
+      case 'OVA':
+      case 'Cartoon':
+        return 'series';
+      case 'NSFW':
+        return 'adult';
+      default:
+        return 'movie';
+    }
+  }
+
+  MediaItem mediaFromSearch(Map<String, dynamic> j, String apiName) {
+    final type = _mediaType((j['type'] ?? '').toString());
+    final score = (j['score'] ?? '').toString();
+    return MediaItem(
+      id: (j['url'] ?? '').toString(),
+      title: (j['name'] ?? '').toString(),
+      poster: (j['posterUrl'] ?? '').toString(),
+      backdrop: (j['posterUrl'] ?? '').toString(),
+      type: type,
+      subtitle: [apiName, (j['quality'] ?? '').toString()].where((e) => e.isNotEmpty && e != 'null').join(' - '),
+      rating: score,
+      description: '',
+      source: 'ext:$apiName',
+    );
+  }
+}

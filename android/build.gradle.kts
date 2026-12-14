@@ -2,6 +2,8 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        // CloudStream's extension API is published on JitPack.
+        maven("https://jitpack.io")
     }
 }
 

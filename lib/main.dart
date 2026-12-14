@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:video_player_media_kit/video_player_media_kit.dart';
@@ -10,6 +12,7 @@ import 'design/ui_settings.dart';
 import 'desktop/desktop_window.dart';
 import 'player_session.dart';
 import 'profiles/profile_scope.dart';
+import 'services/provider_registry.dart';
 import 'services/youtube_auth.dart';
 import 'screens/root_shell.dart';
 import 'theme.dart';
@@ -35,6 +38,11 @@ void main() async {
   uiSettings.init();
   final profiles = ProfileController(appState);
   YoutubeAuth.instance.load();
+  // Diagnostics for the CloudStream extension runtime: on in debug builds,
+  // or in any build started with --dart-define=EXTENSION_DEBUG=true.
+  if (const bool.fromEnvironment('EXTENSION_DEBUG', defaultValue: kDebugMode)) {
+    unawaited(ProviderRegistry.instance.debugBootstrap());
+  }
   runApp(
     MultiProvider(
       providers: [

@@ -12,7 +12,9 @@ import '../design/tokens.dart';
 import '../design/typography.dart';
 import '../design/ui_settings.dart';
 import '../profiles/profile_scope.dart';
+import '../services/cloudstream_index.dart';
 import '../services/extension_manager.dart';
+import '../services/provider_registry.dart';
 import '../widgets/ad_overlay.dart';
 import '../widgets/primitives/primitives.dart';
 
@@ -694,11 +696,36 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   final _manager = ExtensionManager.instance;
   final _repoField = TextEditingController();
   bool _busy = false;
+  List<IndexedRepo> _index = const [];
+  bool _indexLoading = false;
 
   @override
   void initState() {
     super.initState();
     _manager.load();
+    _loadIndex();
+  }
+
+  Future<void> _loadIndex() async {
+    setState(() => _indexLoading = true);
+    final list = await CloudstreamIndex.load();
+    if (!mounted) return;
+    setState(() {
+      _index = list;
+      _indexLoading = false;
+    });
+  }
+
+  Future<void> _addAll(List<IndexedRepo> list) async {
+    setState(() => _busy = true);
+    final added = await _manager.addRepos(list.map((e) => e.url));
+    if (!mounted) return;
+    setState(() => _busy = false);
+    showAppMessage(
+      context,
+      added == 0 ? 'Everything is already added.' : '$added repositories added.',
+      tone: added == 0 ? AppMessageTone.neutral : AppMessageTone.success,
+    );
   }
 
   @override
@@ -852,6 +879,8 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final note = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
+    final showNsfw = ProfileScope.of(context).contentSource == ContentSource.adult;
+    final indexed = _index.where((r) => !r.nsfw || showNsfw).toList();
     final filter = _filterRepo;
     final available = filter == null ? _manager.available : _manager.available.where((p) => p.repoUrl == filter).toList();
     final updates = _manager.available.where(_manager.hasUpdate).length;
@@ -865,6 +894,70 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
     return AnimatedBuilder(
       animation: _manager,
       builder: (context, _) => Column(children: [
+        _SectionCard(
+          title: 'Community repositories',
+          child: Column(children: [
+            Row(children: [
+              Expanded(
+                child: Text(
+                  'From the CloudStream wiki · new extensions appear here automatically',
+                  style: note,
+                ),
+              ),
+              IconButton(
+                tooltip: 'Refresh',
+                onPressed: _indexLoading ? null : _loadIndex,
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+              ),
+            ]),
+            if (_indexLoading) const Padding(padding: EdgeInsets.all(12), child: LinearProgressIndicator()),
+            if (!_indexLoading && indexed.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  _index.isEmpty ? 'Could not read the CloudStream wiki right now.' : 'No repositories listed for this profile.',
+                  style: note,
+                ),
+              ),
+            if (indexed.isNotEmpty) ...[
+              Row(children: [
+                Text('${indexed.length} repositories', style: note),
+                const Spacer(),
+                TextButton(
+                  onPressed: _busy ? null : () => _addAll(indexed),
+                  child: const Text('Add all'),
+                ),
+              ]),
+              SizedBox(
+                height: 300,
+                child: ListView.builder(
+                  itemCount: indexed.length,
+                  itemBuilder: (context, i) {
+                    final repo = indexed[i];
+                    final added = _manager.repos.any((r) => r.url == repo.url);
+                    return ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(repo.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13.5)),
+                      subtitle: Text(
+                        [if (repo.nsfw) '18+', if (repo.shortcode.isNotEmpty) repo.shortcode, repo.host].join(' · '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: note,
+                      ),
+                      trailing: added
+                          ? const Icon(Icons.check_circle_outline)
+                          : TextButton(
+                              onPressed: _busy ? null : () => _manager.addRepo(repo.url),
+                              child: const Text('Add'),
+                            ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ]),
+        ),
         _SectionCard(
           title: 'Repositories',
           child: Column(children: [
@@ -989,9 +1082,45 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
           ]),
         ),
         _SectionCard(
+          title: 'Runtime providers',
+          child: AnimatedBuilder(
+            animation: ProviderRegistry.instance,
+            builder: (context, _) {
+              final registry = ProviderRegistry.instance;
+              if (!registry.isAndroidRuntime) {
+                return Text('CloudStream extensions run inside Android builds only.', style: note);
+              }
+              if (registry.extensions.isEmpty) {
+                return Text(
+                  'No provider loaded. Install an extension above and keep it enabled; it loads automatically.',
+                  style: note,
+                );
+              }
+              return Column(children: [
+                for (final provider in registry.extensions)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.play_circle_outline_rounded),
+                    title: Text(provider.apiName, style: const TextStyle(fontSize: 14)),
+                    subtitle: Text(
+                      [provider.mainUrl, provider.lang].where((e) => e.isNotEmpty).join(' · '),
+                      style: note,
+                    ),
+                  ),
+                if (registry.pluginErrors.isNotEmpty)
+                  for (final error in registry.pluginErrors.values)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(error, style: note.copyWith(color: scheme.error)),
+                    ),
+              ]);
+            },
+          ),
+        ),
+        _SectionCard(
           title: 'How this works',
           child: Text(
-            'Repositories and downloaded extensions are stored on this device. Running a CloudStream extension needs the CloudStream provider runtime; this build manages and keeps them ready, and providers appear here once the runtime is connected.',
+            'Repositories and downloaded extensions are stored on this device. On Android, enabled extensions are loaded by the Streamix runtime and their providers can be selected from the button on the Home screen; the other platforms keep managing them without running them.',
             style: note.copyWith(height: 1.45),
           ),
         ),

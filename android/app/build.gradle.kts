@@ -15,7 +15,8 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     namespace = "com.streamix.streamix_app"
-    compileSdk = flutter.compileSdkVersion
+    // The CloudStream extension API (library-android) is built against API 37.
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -60,4 +61,17 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    // CloudStream extension API (BasePlugin, MainAPI, APIHolder, ...) that
+    // .cs3 packages are compiled against. The old com.lagradost:cloudstream3
+    // coordinate no longer exists on JitPack; this is its current home.
+    implementation("com.github.recloudstream.cloudstream:library:4.9.1")
+    // Runtime-only dependencies of that library that the host code also
+    // touches directly: OkHttp (network) and NewPipeExtractor (YouTube-style
+    // providers need a Downloader installed). Versions match the resolved
+    // runtime classpath of the library.
+    implementation("com.squareup.okhttp3:okhttp:5.3.2")
+    implementation("com.github.teamnewpipe:NewPipeExtractor:v0.26.3")
 }

@@ -11,6 +11,7 @@ import '../services/castle.dart';
 import '../services/feed_engine.dart';
 import '../services/fikfap.dart';
 import '../services/pornhat.dart';
+import '../services/provider_registry.dart';
 import '../services/redgifs.dart';
 import '../services/youtube.dart';
 import '../services/youtube_account.dart';
@@ -104,7 +105,28 @@ class _HomeScreenState extends State<HomeScreen> {
     final app = context.read<AppState>();
     final spec = ProfileScope.specOf(context);
     try {
-      switch (spec.contentSource) {
+      // An active CloudStream provider replaces the profile's built-in feed;
+      // an empty answer (offline, provider broken) falls through to it.
+      final registry = ProviderRegistry.instance;
+      await registry.ensureLoaded();
+      final extension = registry.activeProvider(spec.id);
+      var usedExtension = false;
+      if (extension != null) {
+        final home = await registry.getHome(extension, 1);
+        if (home.isNotEmpty) {
+          usedExtension = true;
+          final seen = <String>{};
+          rows = [];
+          for (final row in home) {
+            final filtered = row.items.where((m) => seen.add(m.id) && !app.isHiddenItem(m.id)).toList();
+            if (filtered.isNotEmpty) rows.add(_RowData(row.name, filtered));
+          }
+          hero = home.first.items.take(8).toList();
+          shorts = [];
+        }
+      }
+      if (!usedExtension) {
+        switch (spec.contentSource) {
         case ContentSource.catalog:
           final entries = CastleService.rows.entries.toList();
           final lists = await Future.wait(entries.map((e) => CastleService.catalog(e.key)));
@@ -169,6 +191,7 @@ class _HomeScreenState extends State<HomeScreen> {
             if (heroMixed.length >= 10) break;
           }
           hero = heroMixed.isNotEmpty ? heroMixed.take(8).toList() : (rows.isNotEmpty ? rows.first.items.take(8).toList() : shortsMedia.take(8).toList());
+        }
       }
     } catch (e) {
       error = e.toString();
@@ -434,26 +457,111 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     final spec = ProfileScope.of(context);
-    return RefreshIndicator(
-      onRefresh: _load,
-      child: SafeArea(
-        bottom: false,
-        child: ListView(
-          controller: _scroll,
-          padding: const EdgeInsets.only(top: 4, bottom: 120),
-          children: [
-            if (loading) const SkeletonHome()
-            else if (error != null)
-              EmptyState(message: 'Could not load content.\n$error', onRetry: _load)
-            else ...[
-              if (hero.isNotEmpty) HeroCarousel(items: hero, style: spec.heroStyle, onTap: _openMedia, onPlay: _openMedia),
-              ..._lanes(spec),
-              if (hero.isEmpty && rows.isEmpty) EmptyState(message: 'Nothing loaded. Pull to refresh.', onRetry: _load),
-            ],
-          ],
+    return Stack(
+      children: [
+        RefreshIndicator(
+          onRefresh: _load,
+          child: SafeArea(
+            bottom: false,
+            child: ListView(
+              controller: _scroll,
+              padding: const EdgeInsets.only(top: 4, bottom: 120),
+              children: [
+                if (loading) const SkeletonHome()
+                else if (error != null)
+                  EmptyState(message: 'Could not load content.\n$error', onRetry: _load)
+                else ...[
+                  if (hero.isNotEmpty) HeroCarousel(items: hero, style: spec.heroStyle, onTap: _openMedia, onPlay: _openMedia),
+                  ..._lanes(spec),
+                  if (hero.isEmpty && rows.isEmpty) EmptyState(message: 'Nothing loaded. Pull to refresh.', onRetry: _load),
+                ],
+              ],
+            ),
+          ),
         ),
+        // Active content provider, above the floating dock.
+        Positioned(
+          right: 16,
+          bottom: 96 + MediaQuery.viewPaddingOf(context).bottom,
+          child: _providerButton(spec),
+        ),
+      ],
+    );
+  }
+
+  /// Pill showing the active provider; tapping lists the built-in scraper
+  /// plus every loaded extension provider for this profile.
+  Widget _providerButton(ProfileSpec spec) {
+    final registry = ProviderRegistry.instance;
+    return AnimatedBuilder(
+      animation: registry,
+      builder: (context, _) {
+        final isExtension = registry.activeProvider(spec.id) != null;
+        final scheme = Theme.of(context).colorScheme;
+        return Material(
+          color: scheme.secondaryContainer,
+          elevation: 3,
+          borderRadius: BorderRadius.circular(999),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(999),
+            onTap: () => _pickProvider(spec),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(isExtension ? Icons.extension_rounded : Icons.play_circle_outline_rounded, size: 18, color: scheme.onSecondaryContainer),
+                const SizedBox(width: 6),
+                Text(registry.activeName(spec.id), style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5, color: scheme.onSecondaryContainer)),
+              ]),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _pickProvider(ProfileSpec spec) async {
+    final registry = ProviderRegistry.instance;
+    await registry.ensureLoaded();
+    if (!mounted) return;
+    final options = registry.optionsFor(spec.id);
+    final active = registry.activeProvider(spec.id)?.apiName ?? '';
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Theme.of(context).colorScheme.surface,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(20, 16, 20, 4),
+            child: Text('Content provider', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: Text('Extensions load from Settings → Extensions. Without one the profile keeps its built-in source.',
+                style: TextStyle(color: Theme.of(ctx).colorScheme.onSurfaceVariant, fontSize: 11.5, height: 1.4)),
+          ),
+          Flexible(
+            child: ListView(
+              shrinkWrap: true,
+              children: [
+                for (final option in options)
+                  ListTile(
+                    leading: Icon(option.isExtension ? Icons.extension_rounded : Icons.movie_outlined),
+                    title: Text(option.name, style: const TextStyle(fontWeight: FontWeight.w600)),
+                    subtitle: option.subtitle.isEmpty ? null : Text(option.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11)),
+                    trailing: option.id == active ? const Icon(Icons.check_circle_rounded) : null,
+                    onTap: () => Navigator.pop(ctx, option.isExtension ? option.id : ''),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ]),
       ),
     );
+    if (selected == null) return;
+    await registry.setActive(spec.id, selected.isEmpty ? null : selected);
+    if (mounted) _load();
   }
 
   // ------------------------------------------------------------ spec lanes

@@ -7,6 +7,7 @@ import '../profiles/profile_scope.dart';
 import '../services/castle.dart';
 import '../services/fikfap.dart';
 import '../services/pornhat.dart';
+import '../services/provider_registry.dart';
 import '../services/redgifs.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
@@ -51,7 +52,15 @@ class _SearchScreenState extends State<SearchScreen> {
     List<MediaItem> media = [];
     List<ShortItem> shorts = [];
     List<MediaItem> channels = [];
-    switch (spec.contentSource) {
+    final registry = ProviderRegistry.instance;
+    await registry.ensureLoaded();
+    final extension = registry.activeProvider(spec.id);
+    if (extension != null) {
+      media = await registry.search(extension, query);
+    }
+    // Empty extension results keep the profile's own search working.
+    if (extension == null || media.isEmpty) {
+      switch (spec.contentSource) {
       case ContentSource.catalog:
         media = await CastleService.search(query);
       case ContentSource.youtube:
@@ -85,6 +94,7 @@ class _SearchScreenState extends State<SearchScreen> {
             if (channels.length >= 6) break;
           }
         }
+      }
     }
     if (!mounted) return;
     final seenM = <String>{};

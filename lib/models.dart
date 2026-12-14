@@ -21,6 +21,10 @@ class MediaItem {
   final String trailerId;
   final List<EpisodeItem> episodes;
 
+  /// Which backend produced this item, e.g. `ext:<provider>` for a
+  /// CloudStream extension. Empty means the profile's built-in scraper.
+  final String source;
+
   const MediaItem({
     required this.id,
     required this.title,
@@ -43,6 +47,7 @@ class MediaItem {
     this.castPhotos = const [],
     this.trailerId = '',
     this.episodes = const [],
+    this.source = '',
   });
 
   bool get isVertical => type == 'short';
@@ -70,6 +75,7 @@ class MediaItem {
     List<String>? castPhotos,
     String? trailerId,
     List<EpisodeItem>? episodes,
+    String? source,
   }) {
     return MediaItem(
       id: id ?? this.id,
@@ -93,6 +99,7 @@ class MediaItem {
       castPhotos: castPhotos ?? this.castPhotos,
       trailerId: trailerId ?? this.trailerId,
       episodes: episodes ?? this.episodes,
+      source: source ?? this.source,
     );
   }
   String get typeLabel => switch (type) {
@@ -112,6 +119,11 @@ class EpisodeItem {
   final int episode;
   final String thumbnail;
   final String description;
+
+  /// Opaque payload a CloudStream provider expects in `loadLinks` (its
+  /// `Episode.data`). Empty for the built-in scrapers.
+  final String data;
+
   const EpisodeItem({
     required this.id,
     required this.title,
@@ -119,6 +131,7 @@ class EpisodeItem {
     this.episode = 1,
     this.thumbnail = '',
     this.description = '',
+    this.data = '',
   });
 }
 

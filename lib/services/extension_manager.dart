@@ -233,6 +233,14 @@ class ExtensionManager extends ChangeNotifier {
   String? get error => _error;
 
   Future<void> load() async {
+    await loadCached();
+    if (_repos.isNotEmpty) await refresh();
+  }
+
+  /// Reads the saved repositories and downloaded extensions from disk without
+  /// touching the network. [load] calls this before refreshing; the provider
+  /// registry uses it alone so a home-screen load never waits on repositories.
+  Future<void> loadCached() async {
     if (_loaded) return;
     _loaded = true;
     try {
@@ -254,7 +262,6 @@ class ExtensionManager extends ChangeNotifier {
       }
     } catch (_) {}
     notifyListeners();
-    if (_repos.isNotEmpty) await refresh();
   }
 
   /// Accepts a full repo URL, a bare host/path, a known shortcode or a
@@ -298,6 +305,26 @@ class ExtensionManager extends ChangeNotifier {
     await _saveRepos();
     await refresh();
     return true;
+  }
+
+  /// Adds several repositories in one run, refreshing the plugin lists once
+  /// at the end. Used by the wiki index ("Add all").
+  Future<int> addRepos(Iterable<String> urls) async {
+    var added = 0;
+    for (final input in urls) {
+      final url = resolve(input);
+      if (url.isEmpty || !url.startsWith('http')) continue;
+      if (_repos.any((r) => r.url == url)) continue;
+      final (repo, _) = await _fetchRepo(url);
+      if (repo == null) continue;
+      _repos.add(repo);
+      added++;
+    }
+    if (added > 0) {
+      await _saveRepos();
+      await refresh();
+    }
+    return added;
   }
 
   Future<void> removeRepo(String url) async {

@@ -4,6 +4,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../player_session.dart';
 import '../services/castle.dart';
+import '../services/provider_registry.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
@@ -31,6 +32,19 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   Future<void> _load() async {
+    final extension = ProviderRegistry.instance.providerFromSource(item.source);
+    if (extension != null) {
+      final detailed = await ProviderRegistry.instance.load(extension, item.id);
+      if (!mounted) return;
+      setState(() {
+        if (detailed != null) item = detailed;
+        recommended = [];
+        final seasons = item.episodes.map((e) => e.season).toSet().toList()..sort();
+        _season = seasons.isEmpty ? null : seasons.first;
+        loading = false;
+      });
+      return;
+    }
     final detailed = await CastleService.details(item);
     final recs = await CastleService.catalog(item.type == 'series' ? 'series/trending-series' : 'movie/trending-movies');
     if (!mounted) return;
@@ -84,13 +98,16 @@ class _DetailScreenState extends State<DetailScreen> {
       }
     }
     final chosen = target;
+    final extension = ProviderRegistry.instance.providerFromSource(item.source);
     showModalBottomSheet(
       context: context,
       backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
       builder: (sheetCtx) => StreamPickerSheet(
         title: chosen == null ? 'Select stream' : 'S${chosen.season}E${chosen.episode} ? Select stream',
-        loader: () => CastleService.streams(item, episode: chosen),
+        loader: () => extension != null
+            ? ProviderRegistry.instance.loadLinks(extension, item.id, chosen?.data ?? item.streamUrl)
+            : CastleService.streams(item, episode: chosen),
         onPick: (option, all) async {
           Navigator.pop(sheetCtx);
           await session.open(item, option.url, headers: option.headers, qualities: all, episode: chosen, startAt: startAt);
