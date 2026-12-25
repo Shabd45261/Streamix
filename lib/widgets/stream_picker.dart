@@ -22,6 +22,9 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
   List<StreamOption> streams = [];
   final Map<String, bool?> status = {};
   bool loading = true;
+  bool failed = false;
+  bool _picked = false;
+  bool _picking = false;
 
   @override
   void initState() {
@@ -30,18 +33,34 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
   }
 
   Future<void> _load() async {
-    final list = widget.direct ?? await widget.loader?.call() ?? [];
-    if (!mounted) return;
-    setState(() {
-      streams = list;
-      loading = false;
-    });
-    for (final s in list) {
-      _probe(s);
+    if (_picking) return;
+    _picking = true;
+    try {
+      final list = widget.direct ??
+          await (widget.loader?.call() ?? Future.value(const <StreamOption>[]))
+              .timeout(const Duration(seconds: 75));
+      if (!mounted) return;
+      setState(() {
+        streams = list;
+        loading = false;
+        failed = false;
+      });
+      for (final s in list) {
+        _probe(s);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        failed = true;
+      });
+    } finally {
+      _picking = false;
     }
   }
 
   Future<void> _probe(StreamOption s) async {
+    if (!mounted) return;
     setState(() => status[s.url] = null);
     bool ok = false;
     final client = http.Client();
@@ -109,7 +128,13 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
               Padding(
                 padding: const EdgeInsets.all(20),
                 child: Column(mainAxisSize: MainAxisSize.min, children: [
-                  const Text('No streams found for this title right now.', style: TextStyle(color: AppColors.muted)),
+                  Text(
+                    failed
+                        ? 'Could not load streams. Check your connection and try again.'
+                        : 'No streams found for this title right now.',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: AppColors.muted),
+                  ),
                   const SizedBox(height: 10),
                   OutlinedButton.icon(onPressed: () {
                     setState(() => loading = true);
@@ -138,7 +163,14 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
                         const SizedBox(width: 6),
                         const Icon(Icons.play_arrow_rounded),
                       ]),
-                      onTap: () => widget.onPick(s, streams),
+                      onTap: _picked
+                          ? null
+                          : () {
+                              // Lock after the first tap so a double tap can
+                              // never open two players.
+                              _picked = true;
+                              widget.onPick(s, streams);
+                            },
                     );
                   },
                 ),

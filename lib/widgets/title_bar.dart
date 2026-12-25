@@ -27,19 +27,29 @@ class _DesktopTitleBarState extends State<DesktopTitleBar> with WindowListener {
       return;
     }
     windowManager.addListener(this);
+    DesktopWindow.fullScreen.addListener(_onFullScreenChanged);
     _refresh();
   }
 
   @override
   void dispose() {
-    if (DesktopWindow.supported) windowManager.removeListener(this);
+    if (DesktopWindow.supported) {
+      windowManager.removeListener(this);
+      DesktopWindow.fullScreen.removeListener(_onFullScreenChanged);
+    }
     super.dispose();
+  }
+
+  void _onFullScreenChanged() {
+    if (mounted) setState(() => _fullScreen = DesktopWindow.fullScreen.value);
   }
 
   Future<void> _refresh() async {
     if (!DesktopWindow.supported) return;
     final max = await windowManager.isMaximized();
-    final full = await windowManager.isFullScreen();
+    // DesktopWindow is the single source of truth for full screen: on Windows
+    // it is driven by the native runner, elsewhere by window_manager.
+    final full = DesktopWindow.fullScreen.value;
     if (mounted) setState(() {
       _maximized = max;
       _fullScreen = full;

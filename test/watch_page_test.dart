@@ -128,7 +128,7 @@ void main() {
 
         expect(find.text(item.title), findsWidgets);
         expect(find.text('Like'), findsOneWidget);
-        expect(find.text('Save'), findsOneWidget);
+        expect(find.text('Add to Library'), findsOneWidget);
         expect(find.text('Share'), findsOneWidget);
         expect(tester.takeException(), isNull, reason: spec.displayName);
       });

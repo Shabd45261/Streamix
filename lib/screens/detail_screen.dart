@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
@@ -21,6 +22,9 @@ class DetailScreen extends StatefulWidget {
 class _DetailScreenState extends State<DetailScreen> {
   late MediaItem item;
   bool loading = true;
+  bool _togglingLibrary = false;
+  bool _playBusy = false;
+  bool _trailerBusy = false;
   List<MediaItem> recommended = [];
   int? _season;
 
@@ -74,73 +78,114 @@ class _DetailScreenState extends State<DetailScreen> {
     final saved = app.progressFor(item.id);
     var target = episode;
     if (item.type == 'series' && target == null) {
-      target = item.episodes.isNotEmpty ? item.episodes.first : null;
+      // Resume the last-watched episode when there is in-progress progress.
+      if (saved != null && !saved.finished) {
+        for (final e in item.episodes) {
+          if (e.season == saved.season && e.episode == saved.episode) {
+            target = e;
+            break;
+          }
+        }
+      }
+      target ??= item.episodes.isNotEmpty ? item.episodes.first : null;
     }
     Duration? startAt;
     if (saved != null && !saved.finished) {
-      if (item.type == 'series') {
-        if (target == null) {
-          for (final e in item.episodes) {
-            if (e.season == saved.season && e.episode == saved.episode) {
-              target = e;
-              break;
-            }
-          }
-        }
-        if (target != null &&
-            target.season == saved.season &&
-            target.episode == saved.episode &&
-            saved.positionMs > 5000) {
-          startAt = Duration(milliseconds: saved.positionMs);
-        }
-      } else if (saved.positionMs > 5000) {
+      if (target != null &&
+          target.season == saved.season &&
+          target.episode == saved.episode &&
+          saved.positionMs > 5000) {
+        startAt = Duration(milliseconds: saved.positionMs);
+      } else if (item.type != 'series' && saved.positionMs > 5000) {
         startAt = Duration(milliseconds: saved.positionMs);
       }
     }
+    if (_playBusy) return;
+    _playBusy = true;
     final chosen = target;
     final extension = ProviderRegistry.instance.providerFromSource(item.source);
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
-      builder: (sheetCtx) => StreamPickerSheet(
-        title: chosen == null ? 'Select stream' : 'S${chosen.season}E${chosen.episode} ? Select stream',
-        loader: () => extension != null
-            ? ProviderRegistry.instance.loadLinks(extension, item.id, chosen?.data ?? item.streamUrl)
-            : CastleService.streams(item, episode: chosen),
-        onPick: (option, all) async {
-          Navigator.pop(sheetCtx);
-          await session.open(item, option.url, headers: option.headers, qualities: all, episode: chosen, startAt: startAt);
-          if (mounted) {
-            Navigator.of(context).push(MaterialPageRoute(
-              builder: (_) => PlayerScreen(
-                series: item.type == 'series' ? item : null,
-                currentEpisode: chosen,
-              ),
+    final media = item;
+    final series = item.type == 'series' ? item : null;
+    try {
+      await showModalBottomSheet(
+        context: context,
+        backgroundColor: AppColors.surface,
+        shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
+        builder: (sheetCtx) => StreamPickerSheet(
+          title: chosen == null ? 'Select stream' : 'S${chosen.season}E${chosen.episode} · Select stream',
+          loader: () => extension != null
+              ? ProviderRegistry.instance.loadLinks(extension, media.id, chosen?.data ?? media.streamUrl)
+              : CastleService.streams(media, episode: chosen),
+          onPick: (option, all) {
+            final nav = Navigator.of(context);
+            Navigator.pop(sheetCtx);
+            // Push the player right away; it shows the loading frame while the
+            // chosen stream connects and offers Retry if every source fails.
+            unawaited(session.start(
+              media,
+              episode: chosen,
+              startAt: startAt,
+              loader: () async => [
+                option,
+                ...all.where((o) => o.url != option.url),
+              ],
             ));
-          }
-        },
-      ),
-    );
+            nav.push(MaterialPageRoute(
+              builder: (_) => PlayerScreen(series: series, currentEpisode: chosen),
+            ));
+          },
+        ),
+      );
+    } finally {
+      _playBusy = false;
+    }
+  }
+
+  /// Adds or removes this title from the profile's Library (watchlist) with
+  /// immediate feedback; the button shows a spinner while the write is saved.
+  Future<void> _toggleLibrary() async {
+    if (_togglingLibrary) return;
+    final app = context.read<AppState>();
+    final wasSaved = app.inWatchlist(item.id);
+    setState(() => _togglingLibrary = true);
+    try {
+      await app.toggleWatchlist(SavedEntry.fromMedia(item));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(
+          content: Text(wasSaved ? 'Removed from Library.' : 'Added to Library.'),
+          duration: const Duration(seconds: 2),
+        ));
+    } finally {
+      if (mounted) setState(() => _togglingLibrary = false);
+    }
   }
 
   Future<void> _trailer() async {
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    var url = item.trailerId.isNotEmpty ? await YoutubeService.streamUrl(item.trailerId) : '';
-    if (url.isEmpty) url = await YoutubeService.trailerStream(item.title, year: item.subtitle);
-    if (mounted) Navigator.pop(context);
-    if (url.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Trailer not found right now.')));
-      }
-      return;
-    }
-    if (!mounted) return;
-    await context.read<PlayerSession>().open(
-      MediaItem(id: 'trailer-${item.id}', title: '${item.title} — Trailer', type: 'youtube', subtitle: 'YouTube trailer'),
-      url,
+    if (_trailerBusy) return;
+    _trailerBusy = true;
+    final nav = Navigator.of(context);
+    final session = context.read<PlayerSession>();
+    final media = MediaItem(
+      id: 'trailer-${item.id}',
+      title: '${item.title} — Trailer',
+      type: 'youtube',
+      subtitle: 'YouTube trailer',
     );
-    if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    // Open the player right away: it resolves the trailer while showing its
+    // loading frame and offers Retry if YouTube has nothing right now.
+    unawaited(session.start(
+      media,
+      recordHistory: false,
+      loader: () async {
+        var url = item.trailerId.isNotEmpty ? await YoutubeService.streamUrl(item.trailerId) : '';
+        if (url.isEmpty) url = await YoutubeService.trailerStream(item.title, year: item.subtitle);
+        return url.isEmpty ? const <StreamOption>[] : [StreamOption(url: url, label: 'Trailer')];
+      },
+    ));
+    nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    _trailerBusy = false;
   }
 
   @override
@@ -148,7 +193,14 @@ class _DetailScreenState extends State<DetailScreen> {
     final seasons = item.episodes.map((e) => e.season).toSet().toList()..sort();
     final episodes = _season == null ? item.episodes : item.episodes.where((e) => e.season == _season).toList();
     return Scaffold(
-      body: CustomScrollView(slivers: [
+      body: Builder(builder: (context) {
+        final inLibrary = context.watch<AppState>().inWatchlist(item.id);
+        final glassButton = OutlinedButton.styleFrom(
+          foregroundColor: Colors.white,
+          side: BorderSide(color: Colors.white.withValues(alpha: .45)),
+          backgroundColor: Colors.black.withValues(alpha: .25),
+        );
+        return CustomScrollView(slivers: [
         SliverAppBar(
           expandedHeight: 380,
           pinned: true,
@@ -184,16 +236,24 @@ class _DetailScreenState extends State<DetailScreen> {
                 left: 16,
                 right: 16,
                 bottom: 12,
-                child: Row(children: [
+                child: Wrap(spacing: 10, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
                   FilledButton.icon(
                     style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
                     onPressed: () => _play(),
                     icon: const Icon(Icons.play_arrow_rounded),
                     label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w800)),
                   ),
-                  const SizedBox(width: 10),
                   OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(foregroundColor: Colors.white, side: BorderSide(color: Colors.white.withValues(alpha: .45)), backgroundColor: Colors.black.withValues(alpha: .25)),
+                    key: const ValueKey('detail-library-button'),
+                    style: glassButton,
+                    onPressed: _togglingLibrary ? null : _toggleLibrary,
+                    icon: _togglingLibrary
+                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        : Icon(inLibrary ? Icons.check_rounded : Icons.bookmark_add_outlined, size: 18),
+                    label: Text(inLibrary ? 'In Library' : 'Add to Library'),
+                  ),
+                  OutlinedButton.icon(
+                    style: glassButton,
                     onPressed: _trailer,
                     icon: const Icon(Icons.movie_filter_outlined, size: 18),
                     label: const Text('Trailer'),
@@ -311,7 +371,8 @@ class _DetailScreenState extends State<DetailScreen> {
           ),
         ],
         SliverToBoxAdapter(child: SizedBox(height: 40 + MediaQuery.viewPaddingOf(context).bottom)),
-      ]),
+      ]);
+      }),
     );
   }
 

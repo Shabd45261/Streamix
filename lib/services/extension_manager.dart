@@ -1,4 +1,6 @@
 import 'dart:convert';
+
+import '../app_version.dart';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -217,7 +219,7 @@ class ExtensionManager extends ChangeNotifier {
     'bigbullapp': 'https://raw.githubusercontent.com/F0Rextasy/bigbullapp-cs/refs/heads/master/repo.json',
   };
 
-  static const _ua = 'Streamix/1.1.1 (Flutter; CloudStream extension manager)';
+  static const _ua = '$kAppUserAgent (Flutter; CloudStream extension manager)';
 
   final List<ExtensionRepo> _repos = [];
   final Map<String, InstalledExtension> _installed = {};
@@ -284,6 +286,7 @@ class ExtensionManager extends ChangeNotifier {
   }
 
   Future<bool> addRepo(String input) async {
+    _error = null;
     final url = resolve(input);
     if (url.isEmpty || !url.startsWith('http')) {
       _error = 'Unknown shortcode. Paste the repository URL instead.';
@@ -444,6 +447,7 @@ class ExtensionManager extends ChangeNotifier {
 
   /// Downloads every available update in one run (CloudStream's update all).
   Future<int> updateAll() async {
+    _error = null;
     var count = 0;
     for (final plugin in _available.where(hasUpdate).toList()) {
       if (await install(plugin)) count++;
@@ -452,8 +456,11 @@ class ExtensionManager extends ChangeNotifier {
   }
 
   Future<bool> install(ExtensionPlugin p) async {
+    _error = null;
     try {
-      final res = await http.get(Uri.parse(p.url)).timeout(const Duration(minutes: 2));
+      final res = await http
+          .get(Uri.parse(p.url), headers: const {'User-Agent': _ua})
+          .timeout(const Duration(minutes: 2));
       final bytes = res.bodyBytes;
       if (res.statusCode != 200 || bytes.length < 1000) {
         _error = 'Download failed for ${p.name}.';

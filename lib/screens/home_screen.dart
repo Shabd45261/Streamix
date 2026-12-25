@@ -10,6 +10,7 @@ import '../player_session.dart';
 import '../services/castle.dart';
 import '../services/feed_engine.dart';
 import '../services/fikfap.dart';
+import '../services/playback_resolver.dart';
 import '../services/pornhat.dart';
 import '../services/provider_registry.dart';
 import '../services/redgifs.dart';
@@ -740,21 +741,31 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     final episode = e.season > 0
-        ? EpisodeItem(id: '${e.id}:${e.season}:${e.episode}', title: e.episodeTitle, season: e.season, episode: e.episode)
+        ? EpisodeItem(
+            id: '${e.id}:${e.season}:${e.episode}',
+            title: e.episodeTitle,
+            season: e.season,
+            episode: e.episode,
+            data: e.episodeData,
+          )
         : null;
     final nav = Navigator.of(context);
     final session = context.read<PlayerSession>();
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final streams = await CastleService.streams(item, episode: episode);
-    if (!mounted) return;
-    nav.pop();
-    if (streams.isEmpty) {
-      nav.push(MaterialPageRoute(builder: (_) => DetailScreen(item: item)));
-      return;
-    }
-    await session.open(item, streams.first.url, headers: streams.first.headers, qualities: streams, episode: episode, startAt: startAt);
-    if (!mounted) return;
-    nav.push(MaterialPageRoute(builder: (_) => PlayerScreen(series: item.type == 'series' ? item : null, currentEpisode: episode)));
+    // The player opens immediately and shows its loading/error frame while
+    // sources resolve, instead of a blind modal spinner.
+    unawaited(session.start(
+      item,
+      episode: episode,
+      startAt: startAt,
+      recordHistory: false,
+      loader: () => resolveStreams(item, episode: episode),
+    ));
+    nav.push(MaterialPageRoute(
+      builder: (_) => PlayerScreen(
+        series: item.type == 'series' ? item : null,
+        currentEpisode: episode,
+      ),
+    ));
   }
 
   void _openChannel(MediaItem m) {
@@ -772,34 +783,34 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _openAdultVideo(MediaItem m, {Duration? startAt}) async {
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final streams = await PornHatService.streams(m.id);
-    if (context.mounted) Navigator.pop(context);
-    if (streams.isEmpty) {
-      if (context.mounted) showAppMessage(context, 'No playable stream found for this video.', tone: AppMessageTone.error);
-      return;
-    }
-    if (!context.mounted) return;
     StreamOption? picked;
+    var all = const <StreamOption>[];
     await showAppSheet(
       context,
       builder: (ctx) => StreamPickerSheet(
         title: 'Select stream',
-        direct: streams,
-        onPick: (s, all) {
+        loader: () => PornHatService.streams(m.id),
+        onPick: (s, list) {
           picked = s;
+          all = list;
           Navigator.pop(ctx);
         },
       ),
     );
     if (picked == null || !context.mounted) return;
     final choice = picked!;
-    await context.read<PlayerSession>().open(m, choice.url, headers: choice.headers, qualities: streams, startAt: startAt);
-    if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    final options = all;
+    final nav = Navigator.of(context);
+    unawaited(context.read<PlayerSession>().start(
+          m,
+          startAt: startAt,
+          loader: () async => [choice, ...options.where((o) => o.url != choice.url)],
+        ));
+    nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 
   Future<void> _openMedia(MediaItem m, {Duration? startAt}) async {
-    if (m.isMovieLike) {
+    if (m.isMovieLike || m.source.startsWith('ext:')) {
       Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: m)));
       return;
     }
@@ -814,24 +825,27 @@ class _HomeScreenState extends State<HomeScreen> {
       Navigator.push(context, MaterialPageRoute(builder: (_) => WatchPage(item: m)));
       return;
     }
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    List<StreamOption> options = [];
-    var url = m.streamUrl;
-    if (url.isEmpty && m.id.isNotEmpty) {
-      options = await YoutubeService.streamOptions(m.id);
-      if (options.isNotEmpty) url = options.first.url;
+    final nav = Navigator.of(context);
+    final session = context.read<PlayerSession>();
+    Future<List<StreamOption>> load() async {
+      var options = <StreamOption>[];
+      var url = m.streamUrl;
+      if (url.isEmpty && m.id.isNotEmpty) {
+        options = await YoutubeService.streamOptions(m.id);
+        if (options.isNotEmpty) url = options.first.url;
+      }
+      if (url.isEmpty) return const [];
+      final headers = url.contains('fikfap') || m.type == 'adult'
+          ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
+          : <String, String>{};
+      return [
+        StreamOption(url: url, label: 'Auto', headers: headers),
+        ...options.where((o) => o.url != url),
+      ];
     }
-    if (context.mounted) Navigator.pop(context);
-    if (url.isEmpty) {
-      if (context.mounted) showAppMessage(context, 'No playable stream found.', tone: AppMessageTone.error);
-      return;
-    }
-    if (!context.mounted) return;
-    final headers = url.contains('fikfap') || m.type == 'adult'
-        ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
-        : <String, String>{};
-    await context.read<PlayerSession>().open(m, url, headers: headers, qualities: options, startAt: startAt);
-    if (context.mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+
+    unawaited(session.start(m, startAt: startAt, loader: load));
+    nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 }
 

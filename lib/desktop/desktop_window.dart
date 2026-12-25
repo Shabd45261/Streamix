@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -26,6 +27,12 @@ abstract final class DesktopWindow {
   static SharedPreferences? _prefs;
   static Timer? _saveTimer;
   static bool _ready = false;
+
+  /// Windows talks to the native runner for full screen: the window_manager
+  /// plugin leaves the taskbar visible when the window was maximised and gets
+  /// confused by the hidden title bar.
+  static const _windowChannel = MethodChannel('streamix/window');
+  static bool get _nativeFullScreen => !kIsWeb && Platform.isWindows;
 
   /// Whether the window is currently in OS full screen. Widgets that draw
   /// their own chrome (title bar, app header) listen to this and hide.
@@ -86,7 +93,16 @@ abstract final class DesktopWindow {
 
     _ready = true;
     windowManager.addListener(_WindowBounds());
-    fullScreen.value = await windowManager.isFullScreen();
+    if (_nativeFullScreen) {
+      try {
+        fullScreen.value =
+            await _windowChannel.invokeMethod<bool>('isFullScreen') ?? false;
+      } catch (_) {
+        fullScreen.value = false;
+      }
+    } else {
+      fullScreen.value = await windowManager.isFullScreen();
+    }
     Timer.periodic(const Duration(seconds: 5), (_) => save());
     // Keep the very first launch's default bounds on disk too.
     save();
@@ -97,6 +113,7 @@ abstract final class DesktopWindow {
   static Future<void> save() async {
     if (!supported || !_ready) return;
     try {
+      if (fullScreen.value) return;
       if (await windowManager.isMaximized()) return;
       if (await windowManager.isFullScreen()) return;
       // Minimized windows report -32000,-32000: saving that would restore the
@@ -126,6 +143,17 @@ abstract final class DesktopWindow {
 
   static Future<void> toggleFullScreen() async {
     if (!supported) return;
+    if (_nativeFullScreen) {
+      final next = !fullScreen.value;
+      try {
+        final actual =
+            await _windowChannel.invokeMethod<bool>('setFullScreen', next);
+        fullScreen.value = actual ?? next;
+      } catch (_) {
+        fullScreen.value = next;
+      }
+      return;
+    }
     final full = await windowManager.isFullScreen();
     await windowManager.setFullScreen(!full);
     fullScreen.value = !full;

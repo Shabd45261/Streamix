@@ -1,14 +1,14 @@
 # Streamix
 
-Streamix is an Android media app for movies, series, YouTube, and adult shorts. It uses a three-profile model so each kind of content has its own home feed, search history, library, watch progress, and recommendations.
+Streamix is a media app for movies, series, YouTube, and adult videos/shorts on **Android** and **Windows PC**. It uses a three-profile model so each kind of content has its own home feed, search history, library, watch progress, and recommendations.
 
 ## Profiles
 
 | Profile | Content | Main sources |
 | --- | --- | --- |
-| Movies | Movies and series with seasons/episodes | Castle / Plavio meta and stream providers |
+| Movies | Movies and series with seasons/episodes | Castle / Plavio + CloudStream extensions |
 | YouTube | YouTube videos and shorts | Direct YouTube extraction (`youtube_explode_dart`) |
-| Adult | Adult videos and vertical shorts | PornHat, FikFap, RedGifs fallback |
+| Adult | Adult videos and vertical shorts | PornHat, FikFap, RedGifs fallback + NSFW CloudStream extensions |
 
 The Adult profile is private by default: it is locked behind a 4-digit PIN, its thumbnails are blurred in the library until revealed, and Android's `FLAG_SECURE` hides its content from the recents screen and screenshots while active.
 
@@ -36,29 +36,32 @@ The Adult profile is private by default: it is locked behind a 4-digit PIN, its 
 
 ## Features
 
-- Material 3 UI with a horizontal pager: Home, Shorts, Search, Library, Settings.
+- Material 3 Expressive UI with a horizontal pager: Home, Shorts, Search, Library, Settings.
 - Profile switcher (tap, long-press, or drag up/down) and per-profile data.
 - Hero carousel, movie/series posters, YouTube 16:9 cards, and shorts rows.
 - Vertical shorts player with preloading, a sliding cache window, likes/dislikes, and channel pages.
-- Movie/series detail pages with trailer, cast, recommendations, and episode lists.
-- Player with minimize-to-mini-player, resize modes, seek gestures, speed, quality/source switching, audio tracks, subtitles, resume, and PiP.
-- Automatic source failover: if a stream does not start or dies, the player tries the next working source and closes when none are left.
+- Movie/series detail pages with trailer, cast, recommendations, episode lists and **Add to Library**.
+- Player with loading/retry states while sources resolve, minimize-to-mini-player, resize modes, seek gestures, speed, quality/source switching, audio tracks, subtitles, resume, and PiP (Android).
+- Automatic source failover: if a stream does not start or dies, the player tries the next working source and offers Retry when none are left.
+- **No ads anywhere** — no pre-roll, no VAST/ExoClick, no launch ad.
+- **CloudStream extensions on Android and Windows PC**: Settings → Extensions manages repositories (URL, shortcode or the CloudStream wiki index), downloads, updates, enables or removes `.cs3` packages, and picks the active provider per profile. On Windows the app ships its own JVM extension host (`exthost\streamix-exthost.jar`) with a bundled trimmed Java 17 runtime, so no Java install is required.
 - Learning feed: on-device ranking from likes, opens, and watch time (stored per profile).
-- Library with continue watching, watchlist, liked videos, history, playlists, and finished items.
+- Library with Continue Watching, Library (saved), Liked, History, playlists/collections and finished items.
 - Search with query expansion/autocomplete fallbacks, recent searches, and channel results.
-- Ads: once-per-day launch ad and a pre-roll ad before normal video plays (no ads in Shorts). VAST/ExoClick with click-through redirect and safe fallback.
 
 ## Requirements
 
 - Flutter 3.44+ / Dart 3.12+
 - Android SDK with a device or emulator (min SDK 24)
-- Java 17
+- Java 17 (Android Gradle builds and the desktop extension host)
+- Windows desktop builds: Visual Studio 2022 with the **Desktop development with C++** workload
 
 ## Build
 
 ```bash
 flutter pub get
 flutter analyze
+flutter test
 flutter build apk --release
 ```
 
@@ -66,31 +69,33 @@ The release APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
 
 ### Windows desktop
 
-Windows builds need **Visual Studio 2022** with the **Desktop development with C++** workload (MSVC, Windows SDK, CMake and Ninja). This requires administrator rights.
-
-Once the toolchain is installed:
+The desktop build bundles the CloudStream extension runtime. Build it once (JDK 17 required):
 
 ```powershell
-flutter build windows --release
+cd desktop_ext_host
+.\gradlew.bat fatJar
+jlink --add-modules java.base,java.logging,java.xml,java.naming,java.sql,java.desktop,java.net.http,jdk.unsupported,jdk.crypto.ec,jdk.zipfs --strip-debug --no-header-files --no-man-pages --compress=2 --output runtime
+cd ..
 ```
 
-or use the helper script, which also zips the runnable folder:
+Then build, bundle `exthost\` and zip the runnable folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1
 ```
 
-The executable is `Streamix.exe`, written under `build\windows\x64\runner\Release\`. It must stay next to the `data` folder and DLLs, so distribute the whole Release folder or the generated zip.
+`desktop_ext_host` is a standalone Kotlin/JVM Gradle project (`gradlew.bat fatJar` → `build\dist\streamix-exthost.jar`). It loads CloudStream `library` 4.9.1 + `library-jvm` 4.9.1, unpacks `.cs3` files and talks newline-delimited JSON with the Flutter app. The host outputs the jar at `build\dist\streamix-exthost.jar`; `build_windows.ps1` copies it and `desktop_ext_host\runtime\` into `Release\exthost\`.
 
-Desktop notes: mouse and trackpad dragging is enabled for the pager and the shorts feed.
+The executable is `Streamix.exe`, written under `build\windows\x64\runner\Release\`. It must stay next to the `data` folder, DLLs and `exthost` folder, so distribute the whole Release folder, the generated zip, or the NSIS installer (`..\installer\Streamix.nsi`).
+
+Desktop notes: mouse and trackpad dragging is enabled for the pager and the shorts feed. Full screen (`F` / `F11` / the player button) covers the Windows taskbar, and player controls appear on mouse move and hide automatically.
 
 ### Desktop controls
 
 - **Keyboard:** `Ctrl+Tab` / `Ctrl+Shift+Tab` (or `Ctrl+Left/Right`) switch tabs, `Ctrl+P` switches profile, `Ctrl+F` opens search, `F1` shows all shortcuts, `Esc` goes back.
 - **Mouse:** wheel and drag scroll; back/forward buttons navigate; right-drag left/right switches tab.
 - **Touch:** two-finger scroll/pan, two-finger tap play/pause, three-finger swipe left/right for tabs and up/down for profiles.
-- **Player:** `Space`/`K` play-pause, `J`/`L` or arrows seek, up/down volume, `F` resize, `S` player menu, `P` picture-in-picture, `Esc` close.
-- **Shorts:** `Space` play-pause, up/down previous/next, `L` like, `D` dislike, `Esc` close. Video playback on Windows is backed by `media_kit` (libmpv) through `video_player_media_kit`; Android keeps the official ExoPlayer implementation.
+- **Player:** `Space`/`K` play-pause, `J`/`L` or arrows seek, up/down volume, `F` full screen, `S` player menu, `P` picture-in-picture (Android), `Esc` exit full screen / close. Video playback on Windows is backed by `media_kit` (libmpv) through `video_player_media_kit`; Android keeps the official ExoPlayer implementation.
 
 ### Release signing
 
@@ -113,25 +118,38 @@ Download the latest signed APK from the [Releases](https://github.com/Shabd45261
 adb install -r Streamix-flutter-latest.apk
 ```
 
+On Windows run `StreamixSetup.exe` (installs per-user to `%LOCALAPPDATA%\Streamix`) or extract `Streamix-windows-latest.zip` and run `Streamix.exe`.
+
 ## Project layout
 
 ```
 lib/
 ├── main.dart              # app entry point
 ├── app_state.dart         # profiles, history, library, privacy state
+├── app_version.dart       # single release version constant
 ├── models.dart            # shared data models
 ├── player_session.dart    # playback session, failover, progress
+├── desktop/               # desktop window/title-bar integration
 ├── screens/               # home, shorts, search, library, detail, player, channel, settings
-├── services/              # content providers, feed learning, fuzzy search, HTTP
-├── widgets/               # shared UI, ad overlay, media actions, profile switcher, privacy lock
+├── services/              # content providers, extensions, feed learning, fuzzy search, HTTP
+├── watch/                 # watch page + launcher
+├── widgets/               # shared UI, media actions, profile switcher, privacy lock
 └── theme.dart             # Material 3 theme
-android/                   # Android runner and signing configuration
+android/                   # Android runner, extension host channel and signing configuration
+desktop_ext_host/          # Kotlin/JVM CloudStream extension host for Windows
+windows/                   # Windows runner (native fullscreen channel) and build script
 assets/                    # profile artwork and app icon
 ```
 
+## Extensions
+
+- Android: `MainActivity.kt` + `ExtensionHost.kt` load `.cs3` plugins through the CloudStream `library` classes.
+- Windows: `lib/services/extension_bridge.dart` launches `exthost\runtime\bin\java.exe -jar exthost\streamix-exthost.jar`; `desktop_ext_host\src\main\kotlin\com\streamix\exthost\Main.kt` speaks the same host protocol as Android.
+- Both feed `ProviderRegistry`, which handles profile filtering (`supportedTypes`), fallback to built-in scrapers, crash recovery and the active provider per profile.
+
 ## Updates
 
-The app checks the latest GitHub release for its platform and offers a download when a newer version is published:
+The app checks the latest GitHub release for its platform and offers a download when a newer version is published; Settings → About has a manual **Check for updates** action.
 
 - Android: https://github.com/Shabd45261/Streamix/releases
 - Windows PC: https://github.com/Shabd45261/Streamix-PC/releases
@@ -142,7 +160,7 @@ The Windows build and portable package are also published in the [Streamix-PC](h
 
 - Streamix is a client for third-party content providers. Provider availability can change, and some sources may stop working without notice. The app marks source health and automatically switches when a source fails.
 - All personal data (history, likes, watch progress, recent searches, feed signals) stays on the device in `SharedPreferences`.
-- Ads are provided by ExoClick; when no ad fills, a short branded fallback is shown instead of blocking the app.
+- Streamix contains no advertising SDKs or ad playback code.
 
 ## License
 

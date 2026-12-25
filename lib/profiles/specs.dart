@@ -27,7 +27,7 @@ abstract final class ProfileSpecs {
     ],
     libraryTabs: [
       LibrarySectionSpec(id: 'continue', title: 'Continue', icon: Icons.play_circle_outline),
-      LibrarySectionSpec(id: 'watchlist', title: 'Watchlist', icon: Icons.bookmark_border_rounded),
+      LibrarySectionSpec(id: 'watchlist', title: 'Library', icon: Icons.bookmark_border_rounded),
       LibrarySectionSpec(id: 'liked', title: 'Liked', icon: Icons.favorite_border_rounded),
       LibrarySectionSpec(id: 'history', title: 'History', icon: Icons.history_rounded),
     ],
@@ -75,7 +75,7 @@ abstract final class ProfileSpecs {
       LibrarySectionSpec(id: 'history', title: 'History', icon: Icons.history_rounded),
       LibrarySectionSpec(id: 'shorts-history', title: 'Shorts history', icon: Icons.slow_motion_video_rounded),
       LibrarySectionSpec(id: 'playlists', title: 'Playlists', icon: Icons.queue_music_rounded),
-      LibrarySectionSpec(id: 'watch-later', title: 'Watch later', icon: Icons.watch_later_outlined),
+      LibrarySectionSpec(id: 'watch-later', title: 'Library', icon: Icons.watch_later_outlined),
       LibrarySectionSpec(id: 'liked', title: 'Liked videos', icon: Icons.thumb_up_outlined),
     ],
     libraryLayout: LibraryLayout.shelves,
@@ -123,7 +123,7 @@ abstract final class ProfileSpecs {
     ],
     libraryTabs: [
       LibrarySectionSpec(id: 'continue', title: 'Continue', icon: Icons.play_circle_outline, privateByDefault: true),
-      LibrarySectionSpec(id: 'watchlist', title: 'Watchlist', icon: Icons.bookmark_border_rounded, privateByDefault: true),
+      LibrarySectionSpec(id: 'watchlist', title: 'Library', icon: Icons.bookmark_border_rounded, privateByDefault: true),
       LibrarySectionSpec(id: 'liked', title: 'Liked', icon: Icons.favorite_border_rounded, privateByDefault: true),
       LibrarySectionSpec(id: 'history', title: 'History', icon: Icons.history_rounded, privateByDefault: true),
     ],

@@ -16,7 +16,6 @@ import 'services/provider_registry.dart';
 import 'services/youtube_auth.dart';
 import 'screens/root_shell.dart';
 import 'theme.dart';
-import 'widgets/ad_host.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -76,14 +75,7 @@ class StreamixApp extends StatelessWidget {
           calm: calm,
           child: ProfileScope(
             controller: context.read<ProfileController>(),
-            child: Stack(
-              children: [
-                child ?? const SizedBox.shrink(),
-                // Above the Navigator, so a pre-roll opened from the player
-                // covers the player instead of playing behind it.
-                const AdHost(),
-              ],
-            ),
+            child: child ?? const SizedBox.shrink(),
           ),
         );
       },

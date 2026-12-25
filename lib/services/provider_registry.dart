@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app_state.dart';
 import '../models.dart';
+import 'extension_bridge.dart';
 import 'extension_manager.dart';
 
 /// One provider (a site) registered by a loaded CloudStream extension.
@@ -17,12 +18,17 @@ class ExtensionProvider {
   final bool hasMainPage;
   final String plugin;
 
+  /// CloudStream `TvType` names this provider can serve (Movie, TvSeries,
+  /// Anime, NSFW, …). Empty when the runtime did not report them.
+  final List<String> supportedTypes;
+
   const ExtensionProvider({
     required this.apiName,
     this.mainUrl = '',
     this.lang = '',
     this.hasMainPage = false,
     this.plugin = '',
+    this.supportedTypes = const [],
   });
 
   factory ExtensionProvider.fromJson(Map<String, dynamic> j) => ExtensionProvider(
@@ -31,6 +37,9 @@ class ExtensionProvider {
         lang: (j['lang'] ?? '').toString(),
         hasMainPage: j['hasMainPage'] == true,
         plugin: (j['plugin'] ?? '').toString(),
+        supportedTypes: (j['supportedTypes'] as List? ?? const [])
+            .map((e) => e.toString())
+            .toList(growable: false),
       );
 }
 
@@ -61,8 +70,9 @@ class ProviderOption {
 /// release install without a debug kernel blob).
 const bool _extensionDebug = bool.fromEnvironment('EXTENSION_DEBUG', defaultValue: kDebugMode);
 
-/// Bridges the CloudStream extension runtime on Android (`streamix/extensions`
-/// MethodChannel) to the rest of the app.
+/// Bridges the CloudStream extension runtime to the rest of the app: on
+/// Android through the `streamix/extensions` MethodChannel, on Windows through
+/// the bundled JVM host (see [ExtensionBridge]).
 ///
 /// Every profile has one active provider; when it is an extension, home,
 /// search, detail and stream loading try it first and fall back to the
@@ -71,10 +81,40 @@ class ProviderRegistry extends ChangeNotifier {
   ProviderRegistry._();
   static final ProviderRegistry instance = ProviderRegistry._();
 
-  static const _channel = MethodChannel('streamix/extensions');
   static const _activePrefix = 'provider_';
 
-  static bool get supported => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  static DesktopExtensionBridge? _desktop;
+  static ChannelExtensionBridge _channelBridge = const ChannelExtensionBridge();
+
+  /// Overrides the transport in tests.
+  @visibleForTesting
+  static set debugBridge(ExtensionBridge? bridge) {
+    _debugBridge = bridge;
+  }
+
+  static ExtensionBridge? _debugBridge;
+
+  static ExtensionBridge get _bridge {
+    if (_debugBridge != null) return _debugBridge!;
+    // Only the real Windows build has the JVM host. In `flutter test` the
+    // default target platform is Android even on a Windows machine, so gate on
+    // defaultTargetPlatform as well as Platform.
+    if (!kIsWeb && Platform.isWindows && defaultTargetPlatform == TargetPlatform.windows) {
+      return _desktop ??= DesktopExtensionBridge();
+    }
+    return _channelBridge;
+  }
+
+  static bool get supported =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          (defaultTargetPlatform == TargetPlatform.windows && Platform.isWindows));
+
+  /// True when this build can execute extensions (Android and Windows PC).
+  bool get isAndroidRuntime => supported;
+
+  /// True while installed extensions are being loaded into the runtime.
+  bool get isLoading => _loading != null;
 
   final List<ExtensionProvider> _extensions = [];
   final Map<String, String> _loadedPaths = {}; // cs3 path -> plugin name
@@ -87,10 +127,30 @@ class ProviderRegistry extends ChangeNotifier {
   String _installedSignature = '';
   bool _managerListening = false;
   bool _initializing = false;
+  bool _hostExitHooked = false;
+
+  /// The desktop JVM host died (crash, killed, OOM). Its loaded-extension
+  /// table is gone, so drop our bookkeeping and let the next access restart
+  /// the host and reload the installed extensions.
+  void _onHostExit() {
+    if (_loadedPaths.isEmpty && _extensions.isEmpty) return;
+    debugPrint('[providers] extension runtime exited; dropping stale providers and reloading');
+    _loadedPaths.clear();
+    _extensions.clear();
+    _pluginErrors.clear();
+    _installedSignature = '';
+    _loading = null;
+    notifyListeners();
+    Future<void>.delayed(const Duration(milliseconds: 400), () {
+      if (!supported || _loadedPaths.isNotEmpty) return;
+      ensureLoaded().catchError(
+        (Object e) => debugPrint('[providers] reload after host exit failed: $e'),
+      );
+    });
+  }
 
   List<ExtensionProvider> get extensions => List.unmodifiable(_extensions);
   Map<String, String> get pluginErrors => Map.unmodifiable(_pluginErrors);
-  bool get isAndroidRuntime => supported;
 
   /// The built-in scraper label for a profile.
   static String defaultName(ProfileType profile) => switch (profile) {
@@ -99,13 +159,30 @@ class ProviderRegistry extends ChangeNotifier {
         ProfileType.youtube => 'YouTube',
       };
 
+  /// Whether [p] declares support for the content types of [profile].
+  static bool supportsProfile(ExtensionProvider p, ProfileType profile) {
+    if (p.supportedTypes.isEmpty) return profile != ProfileType.youtube;
+    switch (profile) {
+      case ProfileType.movies:
+        // Anything that is not exclusively adult or live-TV content.
+        return p.supportedTypes.any(
+          (t) => t != 'NSFW' && t != 'Live' && t != 'Torrent',
+        );
+      case ProfileType.adult:
+        return p.supportedTypes.contains('NSFW');
+      case ProfileType.youtube:
+        return false;
+    }
+  }
+
   /// The active extension provider for [profile], or null when the profile
-  /// uses its built-in scrapers (or the selected one is no longer loaded).
+  /// uses its built-in scrapers (or the selected one is no longer loaded or
+  /// does not support this profile's content types).
   ExtensionProvider? activeProvider(ProfileType profile) {
     final name = _active[profile];
     if (name == null) return null;
     for (final p in _extensions) {
-      if (p.apiName == name) return p;
+      if (p.apiName == name) return supportsProfile(p, profile) ? p : null;
     }
     return null;
   }
@@ -125,7 +202,7 @@ class ProviderRegistry extends ChangeNotifier {
   List<ProviderOption> optionsFor(ProfileType profile) {
     return [
       ProviderOption(id: '', name: defaultName(profile), subtitle: 'Built-in'),
-      for (final p in _extensions)
+      for (final p in _extensions.where((p) => supportsProfile(p, profile)))
         ProviderOption(
           id: p.apiName,
           name: p.apiName,
@@ -146,6 +223,11 @@ class ProviderRegistry extends ChangeNotifier {
     if (!supported) return;
     _initializing = true;
     try {
+      final bridge = _bridge;
+      if (bridge is DesktopExtensionBridge && !_hostExitHooked) {
+        _hostExitHooked = true;
+        bridge.addExitListener(_onHostExit);
+      }
       final manager = ExtensionManager.instance;
       if (!_managerListening) {
         _managerListening = true;
@@ -162,13 +244,42 @@ class ProviderRegistry extends ChangeNotifier {
     }
   }
 
+  bool _syncing = false;
+  bool _syncDirty = false;
+
+  /// Re-reads the installed extension list and brings the runtime in line.
+  /// Syncing is serialized: a change that arrives mid-sync only marks the
+  /// state dirty and the latest list is processed once the current sync ends.
   void _onManagerChanged() {
     if (!supported || _initializing) return;
+    if (_syncing) {
+      _syncDirty = true;
+      return;
+    }
     final enabled = ExtensionManager.instance.installed.where((e) => e.enabled).toList();
     final signature = enabled.map((e) => '${e.path}:${e.version}').join('|');
     if (signature == _installedSignature) return;
-    _installedSignature = signature;
-    _syncInstalled(enabled).catchError((Object e) => debugPrint('[providers] sync failed: $e'));
+    _syncing = true;
+    _syncInstalled(enabled).catchError((Object e) {
+      debugPrint('[providers] sync failed: $e');
+    }).whenComplete(() {
+      _syncing = false;
+      if (_syncDirty) {
+        _syncDirty = false;
+        _onManagerChanged();
+      }
+    });
+  }
+
+  /// Forces a fresh load of installed extensions (Settings "Reload" button).
+  Future<void> reload() async {
+    if (!supported) return;
+    try {
+      await _loading;
+    } catch (_) {}
+    _loading = null;
+    _installedSignature = '';
+    await ensureLoaded();
   }
 
   Future<void> _syncInstalled(List<InstalledExtension> enabled) async {
@@ -188,7 +299,7 @@ class ProviderRegistry extends ChangeNotifier {
     if (_loadedPaths.containsKey(path)) return true;
     if (!_loadingPaths.add(path)) return false;
     try {
-      final res = await _channel.invokeMethod<Map>('loadExtension', {'path': path});
+      final res = await _bridge.invoke<Map>('loadExtension', {'path': path});
       final ok = res?['ok'] == true;
       if (ok) {
         _loadedPaths[path] = (res?['name'] ?? '').toString();
@@ -217,7 +328,7 @@ class ProviderRegistry extends ChangeNotifier {
   Future<void> _unloadPath(String path) async {
     _loadedPaths.remove(path);
     try {
-      await _channel.invokeMethod<Map>('unloadExtension', {'path': path});
+      await _bridge.invoke<Map>('unloadExtension', {'path': path});
     } catch (_) {}
   }
 
@@ -228,7 +339,7 @@ class ProviderRegistry extends ChangeNotifier {
       return;
     }
     try {
-      final list = await _channel.invokeMethod<List>('listProviders') ?? const [];
+      final list = await _bridge.invoke<List>('listProviders') ?? const [];
       _extensions
         ..clear()
         ..addAll(list
@@ -344,7 +455,7 @@ class ProviderRegistry extends ChangeNotifier {
 
   Future<List<ExtensionHomeRow>> getHome(ExtensionProvider provider, int page) async {
     try {
-      final res = await _channel.invokeMethod<Map>('getHome', {'apiName': provider.apiName, 'page': page});
+      final res = await _bridge.invoke<Map>('getHome', {'apiName': provider.apiName, 'page': page});
       final rows = <ExtensionHomeRow>[];
       for (final row in (res?['items'] as List? ?? const []).whereType<Map>()) {
         final items = (row['items'] as List? ?? const [])
@@ -363,7 +474,7 @@ class ProviderRegistry extends ChangeNotifier {
 
   Future<List<MediaItem>> search(ExtensionProvider provider, String query) async {
     try {
-      final res = await _channel.invokeMethod<Map>('search', {
+      final res = await _bridge.invoke<Map>('search', {
         'apiName': provider.apiName,
         'query': query,
         'page': 1,
@@ -383,7 +494,7 @@ class ProviderRegistry extends ChangeNotifier {
   /// extension's episodes; null when the extension could not load it.
   Future<MediaItem?> load(ExtensionProvider provider, String url) async {
     try {
-      final res = await _channel.invokeMethod<Map>('load', {'apiName': provider.apiName, 'url': url});
+      final res = await _bridge.invoke<Map>('load', {'apiName': provider.apiName, 'url': url});
       if (res == null || res['name'] == null) return null;
       final type = _mediaType((res['type'] ?? '').toString());
       final episodes = (res['episodes'] as List? ?? const [])
@@ -428,7 +539,7 @@ class ProviderRegistry extends ChangeNotifier {
 
   Future<List<StreamOption>> loadLinks(ExtensionProvider provider, String url, String data) async {
     try {
-      final res = await _channel.invokeMethod<Map>('loadLinks', {
+      final res = await _bridge.invoke<Map>('loadLinks', {
         'apiName': provider.apiName,
         'url': url,
         'data': data,

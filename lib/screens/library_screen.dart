@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -8,9 +9,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../player_session.dart';
 import '../profiles/profile_scope.dart';
-import '../services/castle.dart';
-import '../services/pornhat.dart';
-import '../services/youtube.dart';
+import '../services/playback_resolver.dart';
 import '../design/tokens.dart';
 import '../theme.dart';
 import '../utils/format.dart';
@@ -45,16 +44,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
     showAppMessage(context, message);
   }
 
-  Future<T?> _withLoading<T>(Future<T?> Function() task) async {
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    T? result;
-    try {
-      result = await task();
-    } catch (_) {}
-    if (mounted) Navigator.of(context, rootNavigator: true).pop();
-    return result;
-  }
-
+  /// The player opens immediately and shows its loading/error frame while the
+  /// source list resolves, so playback never sits behind a blind spinner.
   Future<void> _playMedia(MediaItem item, {Duration? startAt, EpisodeItem? episode}) async {
     final session = context.read<PlayerSession>();
     final nav = Navigator.of(context);
@@ -63,50 +54,30 @@ class _LibraryScreenState extends State<LibraryScreen> {
       nav.push(MaterialPageRoute(builder: (_) => WatchPage(item: item)));
       return;
     }
-    if (item.isMovieLike) {
-      final streams = await _withLoading(() => CastleService.streams(item, episode: episode));
-      if (!mounted) return;
-      if (streams == null || streams.isEmpty) {
-        nav.push(MaterialPageRoute(builder: (_) => DetailScreen(item: item)));
-        return;
-      }
-      await session.open(item, streams.first.url, headers: streams.first.headers, qualities: streams, episode: episode, startAt: startAt);
-      nav.push(MaterialPageRoute(builder: (_) => PlayerScreen(series: item.type == 'series' ? item : null, currentEpisode: episode)));
-      return;
-    }
-    if (item.type == 'adult') {
-      if (item.streamUrl.isNotEmpty) {
-        await session.open(item, item.streamUrl, headers: {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}, startAt: startAt);
-        nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
-        return;
-      }
-      final streams = await _withLoading(() => PornHatService.streams(item.id));
-      if (!mounted) return;
-      if (streams == null || streams.isEmpty) {
-        _snack('No playable stream found for this video.');
-        return;
-      }
-      await session.open(item, streams.first.url, headers: streams.first.headers, qualities: streams, startAt: startAt);
-    } else {
-      List<StreamOption> options = [];
-      String? url = item.streamUrl;
-      if (url.isEmpty) {
-        options = await _withLoading(() => YoutubeService.streamOptions(item.id)) ?? [];
-        if (options.isNotEmpty) url = options.first.url;
-      }
-      if (!mounted) return;
-      if (url.isEmpty) {
-        _snack('Could not resolve this YouTube stream.');
-        return;
-      }
-      await session.open(item, url, startAt: startAt, qualities: options);
-    }
-    nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    unawaited(session.start(
+      item,
+      episode: episode,
+      startAt: startAt,
+      recordHistory: startAt == null,
+      loader: () => resolveStreams(item, episode: episode),
+    ));
+    nav.push(MaterialPageRoute(
+      builder: (_) => PlayerScreen(
+        series: item.type == 'series' ? item : null,
+        currentEpisode: episode,
+      ),
+    ));
   }
 
   Future<void> _resume(WatchEntry e) async {
     final episode = e.season > 0
-        ? EpisodeItem(id: '${e.id}:${e.season}:${e.episode}', title: e.episodeTitle, season: e.season, episode: e.episode)
+        ? EpisodeItem(
+            id: '${e.id}:${e.season}:${e.episode}',
+            title: e.episodeTitle,
+            season: e.season,
+            episode: e.episode,
+            data: e.episodeData,
+          )
         : null;
     await _playMedia(e.toMedia(), startAt: Duration(milliseconds: e.positionMs), episode: episode);
   }
@@ -208,11 +179,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.bookmark_add_outlined),
-            title: const Text('Add to Watch later'),
+            title: const Text('Add to Library'),
             onTap: () {
               Navigator.pop(sheetCtx);
               app.addToWatchlist(SavedEntry.fromHistory(h));
-              _snack('Added to Watch later.');
+              _snack('Added to Library.');
             },
           ),
           ListTile(
@@ -312,8 +283,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final progress = app.progress.where((e) => profileForContent(e.type) == app.profile).toList();
     final continueList = progress.where((e) => !e.finished).toList();
     final finished = progress.where((e) => e.finished).toList();
-    final watchlist = app.watchlist.where((e) => e.type.isEmpty || profileForContent(e.type) == app.profile).toList();
-    final liked = app.likedEntries.where((e) => e.type.isEmpty || profileForContent(e.type) == app.profile).toList();
+    // Watchlist and liked are stored per profile map already; do not filter by
+    // content type here so extension titles tagged "adult" still show up in
+    // the profile where they were saved.
+    final watchlist = app.watchlist;
+    final liked = app.likedEntries;
     final history = app.history.where((h) => profileForHistory(h) == app.profile).toList();
     final counts = <_LibTab, int>{
       _LibTab.continueWatching: continueList.length,
@@ -438,7 +412,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         ];
       case _LibTab.watchlist:
         final list = _sortSaved(watchlist);
-        if (list.isEmpty) return [const EmptyState(message: 'Your Watchlist is empty.\nLong-press a video and choose Add to Watchlist.', icon: Icons.bookmark_border)];
+        if (list.isEmpty) return [const EmptyState(message: 'Your Library is empty.\nTap Add to Library on any movie or series.', icon: Icons.bookmark_border)];
         return [for (final e in list) _savedCard(app, e, watchlist: true)];
       case _LibTab.liked:
         final list = _sortSaved(liked);
@@ -526,20 +500,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
             height: 172,
             emptyMessage: 'Watch later and liked videos live here',
             children: [
-              _playlistTile(Icons.watch_later_outlined, 'Watch later', app.watchlist.length, () => _openSavedList('Watch later', app.watchlist, onRemove: app.removeFromWatchlist)),
-              _playlistTile(Icons.favorite_border, 'Liked videos', app.likedEntries.length, () => _openSavedList('Liked videos', app.likedEntries, onRemove: (id) => app.toggleLiked(id))),
+              _playlistTile(Icons.watch_later_outlined, 'Watch later', app.watchlist.length, () => _openSavedList('Watch later', (a) => a.watchlist, onRemove: app.removeFromWatchlist)),
+              _playlistTile(Icons.favorite_border, 'Liked videos', app.likedEntries.length, () => _openSavedList('Liked videos', (a) => a.likedEntries, onRemove: (id) => app.toggleLiked(id))),
               for (final name in playlists)
                 _playlistTile(Icons.playlist_play, name, app.collectionEntries(name).length,
-                    () => _openSavedList(name, app.collectionEntries(name), onRemove: (id) => app.removeFromCollection(name, id))),
+                    () => _openSavedList(name, (a) => a.collectionEntries(name), onRemove: (id) => app.removeFromCollection(name, id))),
               _newPlaylistTile(app),
             ],
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
             child: Column(children: [
-              _countRow(Icons.watch_later_outlined, 'Watch later', app.watchlist.length, () => _openSavedList('Watch later', app.watchlist, onRemove: app.removeFromWatchlist)),
+              _countRow(Icons.watch_later_outlined, 'Watch later', app.watchlist.length, () => _openSavedList('Watch later', (a) => a.watchlist, onRemove: app.removeFromWatchlist)),
               _countRow(Icons.favorite_border, 'Liked videos', app.likedEntries.length,
-                  () => _openSavedList('Liked videos', app.likedEntries, onRemove: (id) => app.toggleLiked(id))),
+                  () => _openSavedList('Liked videos', (a) => a.likedEntries, onRemove: (id) => app.toggleLiked(id))),
             ]),
           ),
         ],
@@ -561,7 +535,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  void _openSavedList(String title, List<SavedEntry> entries, {required Future<void> Function(String id) onRemove}) {
+  void _openSavedList(String title, List<SavedEntry> Function(AppState app) entries, {required Future<void> Function(String id) onRemove}) {
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => _SavedListScreen(title: title, entries: entries, onRemove: onRemove)),
@@ -600,7 +574,18 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   Widget _continueCard(AppState app, WatchEntry e) {
     final blur = _blurOn;
-    final saved = SavedEntry(id: e.id, title: e.title, poster: e.poster, type: e.type, subtitle: e.subtitle, channelName: e.channelName, channelId: e.channelId, savedAt: e.updatedAt);
+    final saved = SavedEntry(
+      id: e.id,
+      title: e.title,
+      poster: e.poster,
+      type: e.type,
+      subtitle: e.subtitle,
+      channelName: e.channelName,
+      channelId: e.channelId,
+      savedAt: e.updatedAt,
+      source: e.source,
+      streamUrl: e.streamUrl,
+    );
     return Dismissible(
       key: ValueKey('continue-${e.id}'),
       background: Container(
@@ -608,7 +593,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
         padding: const EdgeInsets.symmetric(horizontal: 18),
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(color: AppColors.green.withValues(alpha: .85), borderRadius: BorderRadius.circular(16)),
-        child: const Row(children: [Icon(Icons.bookmark_add_outlined), SizedBox(width: 8), Text('Watchlist', style: TextStyle(fontWeight: FontWeight.w700))]),
+        child: const Row(children: [Icon(Icons.bookmark_add_outlined), SizedBox(width: 8), Text('Add to Library', style: TextStyle(fontWeight: FontWeight.w700))]),
       ),
       secondaryBackground: Container(
         margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
@@ -620,7 +605,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       confirmDismiss: (direction) async {
         if (direction == DismissDirection.startToEnd) {
           await app.addToWatchlist(saved);
-          _snack('Added to Watchlist.');
+          _snack('Added to Library.');
           return false;
         }
         await app.removeProgress(e.id);
@@ -727,7 +712,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       onDismissed: (_) => app.removeHistory(h.id),
       child: PressableScale(
         onTap: () => _openHistory(h, all),
-        onLongPress: () => showMediaActions(context, h.toMedia(), source: 'library'),
+        onLongPress: () => showMediaActions(context, h.toMedia(), source: 'history'),
         child: Container(
           margin: const EdgeInsets.fromLTRB(16, 0, 16, 10),
           padding: const EdgeInsets.all(8),
@@ -756,7 +741,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       width: 210,
       child: PressableScale(
         onTap: () => _openHistory(h, all),
-        onLongPress: () => showMediaActions(context, h.toMedia(), source: 'library'),
+        onLongPress: () => showMediaActions(context, h.toMedia(), source: 'history'),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
           Stack(children: [
             _thumb(h.poster, blur: blur, fallback: Icons.smart_display, width: 210, height: 118, radius: 12),
@@ -781,7 +766,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
       width: 118,
       child: PressableScale(
         onTap: () => _openShortAt(h, all),
-        onLongPress: () => showMediaActions(context, h.toMedia(), source: 'library'),
+        onLongPress: () => showMediaActions(context, h.toMedia(), source: 'history'),
         child: ClipRRect(
           borderRadius: BorderRadius.circular(12),
           child: Stack(fit: StackFit.expand, children: [
@@ -1173,7 +1158,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
             child: const Icon(Icons.delete_outline),
           ),
           onDismissed: (_) => app.removeHistory(h.id),
-          child: _HistoryVideoRow(entry: h, blur: _blurOn, onTap: () => _open(app, h), onMenu: () => _itemMenu(app, h), onLongPress: () => showMediaActions(context, h.toMedia(), source: 'library')),
+          child: _HistoryVideoRow(entry: h, blur: _blurOn, onTap: () => _open(app, h), onMenu: () => _itemMenu(app, h), onLongPress: () => showMediaActions(context, h.toMedia(), source: 'history')),
         ),
       if (shorts.isNotEmpty)
         SizedBox(
@@ -1183,7 +1168,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
             scrollDirection: Axis.horizontal,
             itemCount: shorts.length,
             separatorBuilder: (_, __) => const SizedBox(width: 8),
-            itemBuilder: (_, i) => SizedBox(width: 108, child: _HistoryShortTile(entry: shorts[i], blur: _blurOn, onTap: () => _open(app, shorts[i]), onMenu: () => _itemMenu(app, shorts[i]), onLongPress: () => showMediaActions(context, shorts[i].toMedia(), source: 'library'))),
+            itemBuilder: (_, i) => SizedBox(width: 108, child: _HistoryShortTile(entry: shorts[i], blur: _blurOn, onTap: () => _open(app, shorts[i]), onMenu: () => _itemMenu(app, shorts[i]), onLongPress: () => showMediaActions(context, shorts[i].toMedia(), source: 'history'))),
           ),
         ),
     ];
@@ -1197,10 +1182,14 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
       Navigator.push(context, MaterialPageRoute(builder: (_) => ShortsScreen(contextType: ProfileScope.specOf(context).shortsContext ?? 'youtube', seedItems: shorts, initialIndex: index < 0 ? 0 : index)));
     } else {
       final media = h.toMedia();
-      if (media.isMovieLike) {
+      if (media.isMovieLike || media.source.startsWith('ext:') || media.type == 'youtube') {
         Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: media)));
       } else {
-        Navigator.push(context, MaterialPageRoute(builder: (_) => _HistoryPlaybackScreen(item: media)));
+        // Open the player immediately; it resolves the stream while showing
+        // its loading frame and offers Retry if nothing plays.
+        final session = context.read<PlayerSession>();
+        unawaited(session.start(media, recordHistory: false, loader: () => resolveStreams(media)));
+        Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
       }
     }
   }
@@ -1210,7 +1199,7 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
       context,
       builder: (sheetCtx) => Column(mainAxisSize: MainAxisSize.min, children: [
         ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Remove from history'), onTap: () { Navigator.pop(sheetCtx); app.removeHistory(h.id); }),
-        ListTile(leading: const Icon(Icons.bookmark_add_outlined), title: const Text('Add to Watch later'), onTap: () { Navigator.pop(sheetCtx); app.addToWatchlist(SavedEntry.fromHistory(h)); }),
+        ListTile(leading: const Icon(Icons.bookmark_add_outlined), title: const Text('Add to Library'), onTap: () { Navigator.pop(sheetCtx); app.addToWatchlist(SavedEntry.fromHistory(h)); }),
         ListTile(leading: const Icon(Icons.playlist_add), title: const Text('Add to playlist'), onTap: () { Navigator.pop(sheetCtx); _newPlaylist(); }),
         ListTile(leading: const Icon(Icons.share_outlined), title: const Text('Share'), onTap: () { Navigator.pop(sheetCtx); _share(h); }),
       ]),
@@ -1453,33 +1442,41 @@ class _ShortsHistoryScreen extends StatelessWidget {
 
 class _SavedListScreen extends StatelessWidget {
   final String title;
-  final List<SavedEntry> entries;
+  final List<SavedEntry> Function(AppState app) entries;
   final Future<void> Function(String id) onRemove;
   const _SavedListScreen({required this.title, required this.entries, required this.onRemove});
 
   @override
   Widget build(BuildContext context) {
+    // Watches AppState so removing a row updates this list immediately instead
+    // of leaving a stale snapshot on screen.
+    final app = context.watch<AppState>();
+    final list = entries(app);
     return Scaffold(
       appBar: AppBar(title: Text(title)),
-      body: entries.isEmpty
+      body: list.isEmpty
           ? const EmptyState(message: 'Nothing saved here yet', icon: Icons.playlist_play)
           : ListView.builder(
-              itemCount: entries.length,
+              itemCount: list.length,
               itemBuilder: (_, i) {
-                final e = entries[i];
+                final e = list[i];
                 return ListTile(
+                  key: ValueKey('saved-list-${e.id}'),
                   leading: ClipRRect(borderRadius: BorderRadius.circular(8), child: SizedBox(width: 86, height: 48, child: NetImage(e.poster, fallback: Icons.play_circle_outline))),
                   title: Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis),
                   subtitle: Text(e.typeLabel, style: const TextStyle(color: AppColors.muted, fontSize: 11)),
                   trailing: IconButton(
+                    tooltip: 'Remove',
                     icon: const Icon(Icons.delete_outline, size: 19),
-                    onPressed: () => onRemove(e.id),
+                    onPressed: () async {
+                      final messenger = ScaffoldMessenger.of(context);
+                      await onRemove(e.id);
+                      messenger
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(SnackBar(content: Text('Removed "${e.title}".'), duration: const Duration(seconds: 2)));
+                    },
                   ),
-                  onTap: () {
-                    if (e.toMedia().isMovieLike) {
-                      Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: e.toMedia())));
-                    }
-                  },
+                  onTap: () => _playSavedEntry(context, e),
                 );
               },
             ),
@@ -1487,57 +1484,22 @@ class _SavedListScreen extends StatelessWidget {
   }
 }
 
-/// Plays a history item without a full detail page.
-class _HistoryPlaybackScreen extends StatefulWidget {
-  final MediaItem item;
-  const _HistoryPlaybackScreen({required this.item});
-  @override
-  State<_HistoryPlaybackScreen> createState() => _HistoryPlaybackScreenState();
+void _playSavedEntry(BuildContext context, SavedEntry e) {
+  final m = e.toMedia();
+  if (m.isMovieLike || m.source.startsWith('ext:')) {
+    Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: m)));
+    return;
+  }
+  if (m.type == 'youtube') {
+    Navigator.push(context, MaterialPageRoute(builder: (_) => WatchPage(item: m)));
+    return;
+  }
+  final session = context.read<PlayerSession>();
+  unawaited(session.start(m, loader: () => resolveStreams(m)));
+  Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
 }
 
-class _HistoryPlaybackScreenState extends State<_HistoryPlaybackScreen> {
-  String? _error;
-  @override
-  void initState() {
-    super.initState();
-    _play();
-  }
 
-  Future<void> _play() async {
-    final session = context.read<PlayerSession>();
-    final nav = Navigator.of(context);
-    String url = '';
-    Map<String, String> headers = {};
-    if (widget.item.type == 'adult') {
-      final streams = await PornHatService.streams(widget.item.id);
-      if (streams.isNotEmpty) {
-        url = streams.first.url;
-        headers = streams.first.headers;
-      }
-    } else {
-      url = await YoutubeService.streamUrl(widget.item.id);
-    }
-    if (!mounted) return;
-    if (url.isEmpty) {
-      setState(() => _error = 'No playable stream found.');
-      return;
-    }
-    await session.open(widget.item, url, headers: headers);
-    if (mounted) nav.pushReplacement(MaterialPageRoute(builder: (_) => const PlayerScreen()));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text(widget.item.title)),
-      body: Center(
-        child: _error != null
-            ? Column(mainAxisSize: MainAxisSize.min, children: [Text(_error!), TextButton(onPressed: _play, child: const Text('Retry'))])
-            : const CircularProgressIndicator(),
-      ),
-    );
-  }
-}
 
 // ---------------------------------------------------------------- extensions
 
@@ -1555,6 +1517,7 @@ extension _HistoryEntryX on HistoryEntry {
         streamUrl: streamUrl,
         duration: duration,
         views: views,
+        source: source,
       );
 }
 

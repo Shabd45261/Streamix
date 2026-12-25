@@ -1,5 +1,6 @@
 import 'package:http/http.dart' as http;
 
+import '../app_version.dart';
 import 'extension_manager.dart';
 
 /// One repository listed on the CloudStream wiki.
@@ -26,7 +27,7 @@ class CloudstreamIndex {
   static const listPage = 'https://cloudstream.miraheze.org/wiki/List_of_extensions?action=raw';
   static const nsfwPage = 'https://cloudstream.miraheze.org/wiki/18%2B?action=raw';
 
-  static const _ua = 'Streamix/1.1.1 (CloudStream repository index)';
+  static const _ua = '$kAppUserAgent (CloudStream repository index)';
 
   static Future<List<IndexedRepo>> load() async {
     final pages = await Future.wait([_fetch(listPage), _fetch(nsfwPage)]);

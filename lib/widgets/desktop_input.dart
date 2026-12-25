@@ -270,10 +270,12 @@ class _DesktopInputState extends State<DesktopInput> {
       onPointerMove: _onPointerMove,
       onPointerUp: _onPointerUp,
       onPointerCancel: _onPointerCancel,
-      child: Focus(
-        autofocus: true,
-        child: CallbackShortcuts(
-          bindings: _bindings(altDigits),
+      // Shortcuts must wrap the focused subtree: key events bubble up from the
+      // primary focus, so Focus outside CallbackShortcuts would block them.
+      child: CallbackShortcuts(
+        bindings: _bindings(altDigits),
+        child: Focus(
+          autofocus: true,
           child: widget.child,
         ),
       ),

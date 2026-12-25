@@ -114,7 +114,7 @@ void main() {
 
       expect(find.text('Calm mode'), findsOneWidget);
       expect(find.text('Haptics'), findsOneWidget);
-      for (final title in const ['Appearance', 'Profiles', 'Playback', 'Ads', 'Storage', 'About']) {
+      for (final title in const ['Appearance', 'Profiles', 'Playback', 'Storage', 'Extensions', 'About']) {
         expect(find.text(title), findsOneWidget, reason: 'bento tile $title');
       }
       expect(tester.takeException(), isNull);

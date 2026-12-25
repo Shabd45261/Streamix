@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../app_version.dart';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -15,7 +17,7 @@ import '../profiles/profile_scope.dart';
 import '../services/cloudstream_index.dart';
 import '../services/extension_manager.dart';
 import '../services/provider_registry.dart';
-import '../widgets/ad_overlay.dart';
+import '../services/update_service.dart';
 import '../widgets/primitives/primitives.dart';
 
 /// The Settings hub: quick toggles on top, then a bento grid of category
@@ -136,7 +138,7 @@ class _QuickToggles extends StatelessWidget {
 
 // ---------------------------------------------------------------- categories
 
-enum _SettingsCategory { appearance, profiles, playback, ads, storage, extensions, about }
+enum _SettingsCategory { appearance, profiles, playback, storage, extensions, about }
 
 extension on _SettingsCategory {
   String get id => name;
@@ -145,7 +147,6 @@ extension on _SettingsCategory {
         _SettingsCategory.appearance => 'Appearance',
         _SettingsCategory.profiles => 'Profiles',
         _SettingsCategory.playback => 'Playback',
-        _SettingsCategory.ads => 'Ads',
         _SettingsCategory.storage => 'Storage',
         _SettingsCategory.extensions => 'Extensions',
         _SettingsCategory.about => 'About',
@@ -155,7 +156,6 @@ extension on _SettingsCategory {
         _SettingsCategory.appearance => 'Theme, font, motion',
         _SettingsCategory.profiles => 'Visibility in the switcher',
         _SettingsCategory.playback => 'History and resume',
-        _SettingsCategory.ads => 'Once-a-day sponsor slot',
         _SettingsCategory.storage => 'Caches and history',
         _SettingsCategory.extensions => 'CloudStream providers',
         _SettingsCategory.about => 'Version and sources',
@@ -165,14 +165,13 @@ extension on _SettingsCategory {
         _SettingsCategory.appearance => Icons.palette_outlined,
         _SettingsCategory.profiles => Icons.people_outline_rounded,
         _SettingsCategory.playback => Icons.play_circle_outline_rounded,
-        _SettingsCategory.ads => Icons.campaign_outlined,
         _SettingsCategory.storage => Icons.storage_outlined,
         _SettingsCategory.extensions => Icons.extension_outlined,
         _SettingsCategory.about => Icons.info_outline_rounded,
       };
 
   /// Full-width tiles are the ones with the most controls.
-  bool get wide => this == _SettingsCategory.appearance || this == _SettingsCategory.ads;
+  bool get wide => this == _SettingsCategory.appearance || this == _SettingsCategory.extensions;
 }
 
 // ---------------------------------------------------------------- bento slot
@@ -329,7 +328,6 @@ class _SettingsCategoryPage extends StatelessWidget {
             _SettingsCategory.appearance => const _AppearanceSection(),
             _SettingsCategory.profiles => const _ProfilesSection(),
             _SettingsCategory.playback => const _PlaybackSection(),
-            _SettingsCategory.ads => const _AdsSection(),
             _SettingsCategory.storage => const _StorageSection(),
             _SettingsCategory.extensions => const _ExtensionsSection(),
             _SettingsCategory.about => const _AboutSection(),
@@ -522,35 +520,66 @@ class _PlaybackSection extends StatelessWidget {
           title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
           subtitle: Text('${app.history.length} entries', style: const TextStyle(fontSize: 11.5)),
           trailing: const Icon(Icons.chevron_right),
-          onTap: app.clearHistory,
+          onTap: () => _confirmClearHistory(context),
         ),
       ]),
     );
   }
 }
 
-class _AdsSection extends StatelessWidget {
-  const _AdsSection();
+/// Asks before wiping history + Continue Watching progress for the active
+/// profile, then reports the outcome.
+Future<void> _confirmClearHistory(BuildContext context) async {
+  final app = context.read<AppState>();
+  final count = app.history.length;
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Clear watch history?'),
+      content: Text(
+        count == 0
+            ? 'This removes your Continue Watching progress for ${app.profile.label}.'
+            : 'This removes $count history ${count == 1 ? 'entry' : 'entries'} and all Continue Watching progress for ${app.profile.label}. This cannot be undone.',
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Clear')),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  try {
+    await app.clearHistory();
+    if (context.mounted) showAppMessage(context, 'Watch history cleared.', tone: AppMessageTone.success);
+  } catch (e) {
+    if (context.mounted) showAppMessage(context, 'Could not clear history: $e', tone: AppMessageTone.error);
+  }
+}
 
-  @override
-  Widget build(BuildContext context) {
-    final app = context.watch<AppState>();
-    final scheme = Theme.of(context).colorScheme;
-    return _SectionCard(
-      title: 'Sponsored slot',
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(
-          'A short sponsored ad may play once per day on launch and before normal video playback. Shorts never show pre-roll ads.',
-          style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant, height: 1.45),
-        ),
-        const SizedBox(height: Space.m),
-        OutlinedButton.icon(
-          onPressed: () => app.triggerAd('manual'),
-          icon: const Icon(Icons.play_arrow_rounded),
-          label: const Text('Preview ad'),
-        ),
-      ]),
-    );
+/// Asks before uninstalling an extension, then reports the outcome.
+Future<void> _confirmUninstall(
+  BuildContext context,
+  ExtensionManager manager,
+  String internalName,
+  String name,
+) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('Uninstall extension?'),
+      content: Text('$name will be removed from this device. You can install it again from its repository.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Uninstall')),
+      ],
+    ),
+  );
+  if (ok != true) return;
+  try {
+    await manager.uninstall(internalName);
+    if (context.mounted) showAppMessage(context, '$name uninstalled.', tone: AppMessageTone.success);
+  } catch (e) {
+    if (context.mounted) showAppMessage(context, 'Could not uninstall $name: $e', tone: AppMessageTone.error);
   }
 }
 
@@ -564,7 +593,7 @@ class _StorageSection extends StatefulWidget {
 class _StorageSectionState extends State<_StorageSection> {
   int _imageBytes = 0;
   int _feedBytes = 0;
-  int _adBytes = 0;
+  bool _clearing = false;
 
   @override
   void initState() {
@@ -575,18 +604,14 @@ class _StorageSectionState extends State<_StorageSection> {
   Future<void> _measure() async {
     final image = PaintingBinding.instance.imageCache.currentSizeBytes;
     var feed = 0;
-    var ad = 0;
     try {
       final sp = await SharedPreferences.getInstance();
       feed = utf8.encode(sp.getString('yt_home_cache') ?? '').length;
-      ad = utf8.encode(sp.getString('ad_cached_media') ?? '').length +
-          utf8.encode(sp.getString('ad_cached_click') ?? '').length;
     } catch (_) {}
     if (!mounted) return;
     setState(() {
       _imageBytes = image;
       _feedBytes = feed;
-      _adBytes = ad;
     });
   }
 
@@ -596,45 +621,42 @@ class _StorageSectionState extends State<_StorageSection> {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
-  Future<void> _clearImage() async {
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    await _measure();
-    if (mounted) showAppMessage(context, 'Image cache cleared.');
-  }
-
-  Future<void> _clearFeed() async {
+  Future<void> _runClear(Future<void> Function() task, String done) async {
+    if (_clearing) return;
+    setState(() => _clearing = true);
     try {
-      final sp = await SharedPreferences.getInstance();
-      await sp.remove('yt_home_cache');
-    } catch (_) {}
-    await _measure();
-    if (mounted) showAppMessage(context, 'YouTube home cache cleared.');
+      await task();
+      await _measure();
+      if (mounted) showAppMessage(context, done, tone: AppMessageTone.success);
+    } catch (e) {
+      if (mounted) showAppMessage(context, 'Could not clear: $e', tone: AppMessageTone.error);
+    } finally {
+      if (mounted) setState(() => _clearing = false);
+    }
   }
 
-  Future<void> _clearAds() async {
-    await AdOverlay.clearCache();
-    await _measure();
-    if (mounted) showAppMessage(context, 'Sponsored creative cleared.');
-  }
+  Future<void> _clearImage() => _runClear(() async {
+        PaintingBinding.instance.imageCache.clear();
+        PaintingBinding.instance.imageCache.clearLiveImages();
+      }, 'Image cache cleared.');
 
-  Future<void> _clearAll() async {
-    PaintingBinding.instance.imageCache.clear();
-    PaintingBinding.instance.imageCache.clearLiveImages();
-    try {
-      final sp = await SharedPreferences.getInstance();
-      await sp.remove('yt_home_cache');
-    } catch (_) {}
-    await AdOverlay.clearCache();
-    await _measure();
-    if (mounted) showAppMessage(context, 'Caches cleared.');
-  }
+  Future<void> _clearFeed() => _runClear(() async {
+        final sp = await SharedPreferences.getInstance();
+        await sp.remove('yt_home_cache');
+      }, 'YouTube home cache cleared.');
+
+  Future<void> _clearAll() => _runClear(() async {
+        PaintingBinding.instance.imageCache.clear();
+        PaintingBinding.instance.imageCache.clearLiveImages();
+        final sp = await SharedPreferences.getInstance();
+        await sp.remove('yt_home_cache');
+      }, 'Caches cleared.');
 
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final scheme = Theme.of(context).colorScheme;
-    final total = _imageBytes + _feedBytes + _adBytes;
+    final total = _imageBytes + _feedBytes;
     final subtitle = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
     return _SectionCard(
       title: 'Caches',
@@ -644,8 +666,8 @@ class _StorageSectionState extends State<_StorageSection> {
           leading: const Icon(Icons.image_outlined),
           title: const Text('Clear image cache', style: TextStyle(fontSize: 14)),
           subtitle: Text('Posters and thumbnails · ${_size(_imageBytes)}', style: subtitle),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: _clearImage,
+          trailing: _clearing ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.chevron_right),
+          onTap: _clearing ? null : _clearImage,
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
@@ -653,15 +675,7 @@ class _StorageSectionState extends State<_StorageSection> {
           title: const Text('Clear YouTube home cache', style: TextStyle(fontSize: 14)),
           subtitle: Text('Saved feed and shorts · ${_size(_feedBytes)}', style: subtitle),
           trailing: const Icon(Icons.chevron_right),
-          onTap: _clearFeed,
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.campaign_outlined),
-          title: const Text('Clear sponsored creative', style: TextStyle(fontSize: 14)),
-          subtitle: Text('Cached ad video · ${_size(_adBytes)}', style: subtitle),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: _clearAds,
+          onTap: _clearing ? null : _clearFeed,
         ),
         ListTile(
           contentPadding: EdgeInsets.zero,
@@ -669,13 +683,13 @@ class _StorageSectionState extends State<_StorageSection> {
           title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
           subtitle: Text('${app.history.length} entries', style: subtitle),
           trailing: const Icon(Icons.chevron_right),
-          onTap: app.clearHistory,
+          onTap: _clearing ? null : () => _confirmClearHistory(context),
         ),
         const SizedBox(height: Space.s),
         Row(children: [
           Expanded(child: Text('About ${_size(total)} cached', style: subtitle)),
           TextButton.icon(
-            onPressed: _clearAll,
+            onPressed: _clearing ? null : _clearAll,
             icon: const Icon(Icons.cleaning_services_outlined),
             label: const Text('Clear all caches'),
           ),
@@ -703,6 +717,10 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   void initState() {
     super.initState();
     _manager.load();
+    // Make sure already-installed, enabled extensions are actually running so
+    // the "Runtime providers" card below reflects the live state (and picks up
+    // installs done while Settings was open).
+    ProviderRegistry.instance.ensureLoaded().catchError((Object _) {});
     _loadIndex();
   }
 
@@ -714,6 +732,19 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
       _index = list;
       _indexLoading = false;
     });
+  }
+
+  Future<void> _addOne(IndexedRepo repo) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final ok = await _manager.addRepo(repo.url);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (ok) {
+      showAppMessage(context, '${repo.name} added.', tone: AppMessageTone.success);
+    } else {
+      showAppMessage(context, _manager.error ?? 'Could not add ${repo.name}.', tone: AppMessageTone.error);
+    }
   }
 
   Future<void> _addAll(List<IndexedRepo> list) async {
@@ -735,11 +766,18 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   }
 
   Future<void> _addRepo() async {
+    if (_busy) return;
+    setState(() => _busy = true);
     final ok = await _manager.addRepo(_repoField.text);
     if (!mounted) return;
-    if (ok) _repoField.clear();
-    final error = _manager.error;
-    if (!ok && error != null) showAppMessage(context, error, tone: AppMessageTone.error);
+    setState(() => _busy = false);
+    if (ok) {
+      _repoField.clear();
+      showAppMessage(context, 'Repository added.', tone: AppMessageTone.success);
+    } else {
+      final error = _manager.error;
+      if (error != null) showAppMessage(context, error, tone: AppMessageTone.error);
+    }
   }
 
   Future<void> _install(ExtensionPlugin plugin) async {
@@ -851,7 +889,7 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                   FilledButton.tonalIcon(
                     onPressed: () {
                       Navigator.pop(ctx);
-                      _manager.uninstall(plugin.internalName);
+                      _confirmUninstall(context, _manager, plugin.internalName, plugin.name);
                     },
                     icon: const Icon(Icons.delete_outline_rounded, size: 16),
                     label: const Text('Uninstall'),
@@ -948,7 +986,7 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                       trailing: added
                           ? const Icon(Icons.check_circle_outline)
                           : TextButton(
-                              onPressed: _busy ? null : () => _manager.addRepo(repo.url),
+                              onPressed: _busy ? null : () => _addOne(repo),
                               child: const Text('Add'),
                             ),
                     );
@@ -987,7 +1025,7 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                 ),
               ),
               const SizedBox(width: 8),
-              FilledButton(onPressed: _addRepo, child: const Text('Add')),
+              FilledButton(onPressed: _busy ? null : _addRepo, child: const Text('Add')),
             ]),
           ]),
         ),
@@ -1075,7 +1113,7 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                   IconButton(
                     tooltip: 'Remove',
                     icon: const Icon(Icons.delete_outline_rounded),
-                    onPressed: () => _manager.uninstall(ext.internalName),
+                    onPressed: () => _confirmUninstall(context, _manager, ext.internalName, ext.name),
                   ),
                 ]),
               ),
@@ -1088,31 +1126,56 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
             builder: (context, _) {
               final registry = ProviderRegistry.instance;
               if (!registry.isAndroidRuntime) {
-                return Text('CloudStream extensions run inside Android builds only.', style: note);
+                return Text('CloudStream extensions are not supported on this platform.', style: note);
               }
-              if (registry.extensions.isEmpty) {
-                return Text(
-                  'No provider loaded. Install an extension above and keep it enabled; it loads automatically.',
-                  style: note,
-                );
-              }
-              return Column(children: [
+              final errors = registry.pluginErrors.values.toList();
+              return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                if (registry.isLoading)
+                  const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: LinearProgressIndicator()),
+                if (registry.extensions.isEmpty && !registry.isLoading)
+                  Text(
+                    'No provider loaded. Install an extension above and keep it enabled; it loads automatically.',
+                    style: note,
+                  ),
                 for (final provider in registry.extensions)
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.play_circle_outline_rounded),
                     title: Text(provider.apiName, style: const TextStyle(fontSize: 14)),
                     subtitle: Text(
-                      [provider.mainUrl, provider.lang].where((e) => e.isNotEmpty).join(' · '),
+                      [
+                        if (provider.supportedTypes.isNotEmpty) provider.supportedTypes.join(' / '),
+                        provider.mainUrl,
+                        provider.lang,
+                      ].where((e) => e.isNotEmpty).join(' · '),
                       style: note,
                     ),
                   ),
-                if (registry.pluginErrors.isNotEmpty)
-                  for (final error in registry.pluginErrors.values)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4),
-                      child: Text(error, style: note.copyWith(color: scheme.error)),
-                    ),
+                // Runtime errors stay visible even when nothing loaded: a missing
+                // runtime, a broken .cs3 or an unsupported plugin must not look
+                // like "no extensions installed".
+                for (final error in errors)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(error, style: note.copyWith(color: scheme.error)),
+                  ),
+                const SizedBox(height: 4),
+                TextButton.icon(
+                  key: const ValueKey('settings-reload-providers'),
+                  onPressed: registry.isLoading
+                      ? null
+                      : () async {
+                          try {
+                            await registry.reload();
+                          } catch (e) {
+                            if (context.mounted) {
+                              showAppMessage(context, 'Reload failed: $e', tone: AppMessageTone.error);
+                            }
+                          }
+                        },
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text('Reload providers'),
+                ),
               ]);
             },
           ),
@@ -1120,7 +1183,7 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
         _SectionCard(
           title: 'How this works',
           child: Text(
-            'Repositories and downloaded extensions are stored on this device. On Android, enabled extensions are loaded by the Streamix runtime and their providers can be selected from the button on the Home screen; the other platforms keep managing them without running them.',
+            'Repositories and downloaded extensions are stored on this device. On Android and Windows, enabled extensions are loaded by the Streamix runtime and their providers can be selected from the button on the Home screen.',
             style: note.copyWith(height: 1.45),
           ),
         ),
@@ -1129,8 +1192,25 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   }
 }
 
-class _AboutSection extends StatelessWidget {
+class _AboutSection extends StatefulWidget {
   const _AboutSection();
+
+  @override
+  State<_AboutSection> createState() => _AboutSectionState();
+}
+
+class _AboutSectionState extends State<_AboutSection> {
+  bool _checkingUpdate = false;
+
+  Future<void> _checkForUpdates() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      await UpdateService.checkManually(context);
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1138,8 +1218,19 @@ class _AboutSection extends StatelessWidget {
     return _SectionCard(
       title: 'Streamix',
       child: Column(children: [
-        _KeyValue('Version', '1.1.1+286'),
+        _KeyValue('Version', kAppVersionLabel),
         _KeyValue('Design', 'Material 3 Expressive'),
+        const Divider(height: Space.xl),
+        ListTile(
+          key: const ValueKey('settings-check-updates'),
+          contentPadding: EdgeInsets.zero,
+          leading: _checkingUpdate
+              ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.system_update_rounded),
+          title: const Text('Check for updates', style: TextStyle(fontSize: 14)),
+          subtitle: Text('Current version $kAppVersion', style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+          onTap: _checkingUpdate ? null : _checkForUpdates,
+        ),
         const Divider(height: Space.xl),
         _KeyValue('Movies & Series', 'Castle / Plavio'),
         _KeyValue('YouTube', 'InnerTube + youtube_explode'),

@@ -31,7 +31,6 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _controls = true;
   Timer? _hideTimer;
   bool _locked = false;
-  bool _closingExhausted = false;
   _FitMode _fitMode = _FitMode.normal;
   double _zoom = 1;
 
@@ -66,6 +65,13 @@ class _PlayerScreenState extends State<PlayerScreen>
   Offset? _lastTap;
   DateTime _lastTapTime = DateTime.fromMillisecondsSinceEpoch(0);
 
+  /// Root focus for the player. It sits *inside* [CallbackShortcuts] so key
+  /// events bubble up to the shortcut bindings; refocus it after dialogs.
+  final FocusNode _playerFocus = FocusNode(debugLabel: 'player');
+  bool _completionLatched = false;
+  bool _showBuffering = false;
+  Timer? _bufferingTimer;
+
   PlayerSession get session => context.read<PlayerSession>();
 
   bool get _mobilePlatform => !kIsWeb && (Platform.isAndroid || Platform.isIOS);
@@ -85,6 +91,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     WidgetsBinding.instance.addObserver(this);
     SystemChannel.pipMode.addListener(_onPipMode);
     _scheduleHide();
+    HardwareKeyboard.instance.addHandler(_handleGlobalKey);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       session.playbackTicker.addListener(_tick);
       session.addListener(_onSession);
@@ -93,9 +100,12 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _hideTimer?.cancel();
     _sleepTimer?.cancel();
     _nextTimer?.cancel();
+    _bufferingTimer?.cancel();
+    _playerFocus.dispose();
     WidgetsBinding.instance.removeObserver(this);
     SystemChannel.pipMode.removeListener(_onPipMode);
     session.playbackTicker.removeListener(_tick);
@@ -110,19 +120,64 @@ class _PlayerScreenState extends State<PlayerScreen>
     super.dispose();
   }
 
+  /// F11 is handled globally so it also works while a bottom sheet or dialog
+  /// has focus (route-local shortcuts do not fire for covered routes).
+  bool _handleGlobalKey(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey == LogicalKeyboardKey.f11 && !_mobilePlatform) {
+      DesktopWindow.toggleFullScreen();
+      return true;
+    }
+    return false;
+  }
+
   void _tick() {
     if (!mounted || !session.hasVideo) return;
     final position = session.position;
     final duration = session.duration;
-    if (duration > Duration.zero &&
-        position >= duration - const Duration(milliseconds: 400) &&
-        widget.series != null) {
+    final nearEnd = duration > Duration.zero &&
+        position >= duration - const Duration(milliseconds: 400);
+    if (!nearEnd) _completionLatched = false;
+    if (nearEnd &&
+        !_completionLatched &&
+        (session.series != null || widget.series != null)) {
+      _completionLatched = true;
       _maybeAutoplayNext();
     }
+    _updateBuffering();
     if (mounted) setState(() {});
   }
 
+  /// Shows a spinner only when buffering lasts longer than ~350 ms, so brief
+  /// network hiccups do not flash an indicator.
+  void _updateBuffering() {
+    final buffering = session.hasVideo && session.isBuffering;
+    if (buffering) {
+      if (_showBuffering || _bufferingTimer != null) return;
+      _bufferingTimer = Timer(const Duration(milliseconds: 350), () {
+        _bufferingTimer = null;
+        if (mounted && session.hasVideo && session.isBuffering) {
+          setState(() => _showBuffering = true);
+        }
+      });
+    } else {
+      _bufferingTimer?.cancel();
+      _bufferingTimer = null;
+      if (_showBuffering && mounted) {
+        setState(() => _showBuffering = false);
+      } else {
+        _showBuffering = false;
+      }
+    }
+  }
+
   void _onSession() {
+    if (session.allSourcesFailed || session.error != null) {
+      _nextTimer?.cancel();
+      _nextTimer = null;
+    }
+    if (session.hasVideo) _completionLatched = false;
+    _updateBuffering();
     if (mounted) setState(() {});
     // Give Android the real video shape for the PiP window once it is known.
     if (Platform.isAndroid && !_pipAspectSynced && session.hasVideo) {
@@ -368,10 +423,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       const SingleActivator(LogicalKeyboardKey.keyL): () => session.seekBy(10),
       const SingleActivator(LogicalKeyboardKey.keyM): () =>
           session.setMuted(!session.muted),
-      const SingleActivator(LogicalKeyboardKey.keyF): () => setState(() {
-        _fitMode = _fitMode.next;
-        _zoom = 1;
-      }),
+      const SingleActivator(LogicalKeyboardKey.keyF): _toggleFullScreen,
       const SingleActivator(LogicalKeyboardKey.keyS): _openSheet,
       const SingleActivator(LogicalKeyboardKey.keyI, control: true): _openSheet,
       const SingleActivator(LogicalKeyboardKey.arrowLeft, shift: true): () =>
@@ -379,7 +431,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       const SingleActivator(LogicalKeyboardKey.arrowRight, shift: true): () =>
           session.seekBy(30),
       const SingleActivator(LogicalKeyboardKey.keyP): _pip,
-      const SingleActivator(LogicalKeyboardKey.escape): _minimizeAndPop,
+      const SingleActivator(LogicalKeyboardKey.escape): _handleEscape,
       const SingleActivator(LogicalKeyboardKey.comma): () =>
           session.setSpeed((session.speed - .25).clamp(.5, 2.0)),
       const SingleActivator(LogicalKeyboardKey.period): () =>
@@ -429,8 +481,26 @@ class _PlayerScreenState extends State<PlayerScreen>
   Future<void> _minimizeAndPop() async {
     if (_mobilePlatform)
       await SystemChrome.setPreferredOrientations(DeviceOrientation.values);
+    if (!_mobilePlatform && DesktopWindow.fullScreen.value) {
+      await DesktopWindow.toggleFullScreen();
+    }
     if (session.hasVideo) session.minimize();
     if (mounted) Navigator.of(context).pop();
+  }
+
+  void _toggleFullScreen() {
+    if (_mobilePlatform) return;
+    DesktopWindow.toggleFullScreen();
+    _scheduleHide();
+  }
+
+  /// Esc leaves full screen first; a second Esc closes the player.
+  void _handleEscape() {
+    if (!_mobilePlatform && DesktopWindow.fullScreen.value) {
+      DesktopWindow.toggleFullScreen();
+      return;
+    }
+    _minimizeAndPop();
   }
 
   void _showKeyboardHelp() {
@@ -449,12 +519,13 @@ class _PlayerScreenState extends State<PlayerScreen>
               Text(
                 'Wheel  -  volume, Shift+Wheel  -  seek, Ctrl+Wheel  -  zoom',
               ),
-              Text('F  -  resize mode'),
+              Text('F  -  full screen (resize mode is in the S menu)'),
               Text('S  -  player menu (quality, audio, subtitles, speed)'),
               Text('P  -  picture in picture (Android)'),
               Text(', / .  -  speed down / up'),
               Text('Home / End  -  start / end'),
-              Text('Esc  -  close player'),
+              Text('F11  -  full screen'),
+              Text('Esc  -  exit full screen / close player'),
               Text('Tab / Shift+Tab  -  move between controls'),
               SizedBox(height: 8),
               Text(
@@ -478,8 +549,25 @@ class _PlayerScreenState extends State<PlayerScreen>
     _hideTimer?.cancel();
     if (!_controls) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) setState(() => _controls = false);
+      if (!mounted) return;
+      // Never pull the controls away mid-drag.
+      if (_scrubTarget != null || _gestureValue != null) {
+        _scheduleHide();
+        return;
+      }
+      setState(() => _controls = false);
     });
+  }
+
+  /// Desktop: moving the mouse over the video brings the controls back and
+  /// restarts the auto-hide countdown. The listener sits above the whole
+  /// player, so hovering the controls themselves keeps them alive too.
+  void _onHover(PointerHoverEvent event) {
+    if (event.kind != PointerDeviceKind.mouse || _locked) return;
+    if (!_controls) {
+      setState(() => _controls = true);
+    }
+    _scheduleHide();
   }
 
   void _toggleControls() {
@@ -563,13 +651,8 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _openSheet() async {
     if (!session.hasVideo) return;
-    final subs = session.item != null && session.item!.isMovieLike
-        ? await CastleService.subtitles(
-            session.item!,
-            episode: widget.currentEpisode,
-          )
-        : <SubtitleOption>[];
-    if (!mounted) return;
+    // The sheet opens immediately; the subtitle list loads inside it so the
+    // S key responds instantly even when the subtitle endpoint is slow.
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -579,10 +662,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
       builder: (sheetCtx) => _PlayerSheet(
         session: session,
-        subtitles: subs,
         onSleep: _setSleep,
         onPip: _pip,
         onCast: _cast,
+        onEscape: () {
+          Navigator.pop(sheetCtx);
+          _handleEscape();
+        },
         onFit: () => setState(() {
           _fitMode = _fitMode.next;
           _zoom = 1;
@@ -590,6 +676,72 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
     );
     _scheduleHide();
+    _playerFocus.requestFocus();
+  }
+
+  Future<void> _openAudioSheet() async {
+    final s = session;
+    if (s.audioTracks.length < 2) return;
+    await showModalBottomSheet(
+      context: context,
+      backgroundColor: AppColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: ListenableBuilder(
+          listenable: s,
+          builder: (_, __) => ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(4, 8, 4, 10),
+                child: Text(
+                  'Audio track',
+                  style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                ),
+              ),
+              for (final a in s.audioTracks)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    s.audioTrackId == a.id
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_off,
+                    size: 18,
+                  ),
+                  title: Text(
+                    audioTrackLabel(a),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: (a.channelCount != null || (a.codec ?? '').isNotEmpty)
+                      ? Text(
+                          [
+                            if (a.codec != null && a.codec!.isNotEmpty)
+                              a.codec!.toUpperCase(),
+                            if (a.channelCount != null)
+                              '${a.channelCount} channels',
+                          ].join(' · '),
+                          style: const TextStyle(fontSize: 11),
+                        )
+                      : null,
+                  onTap: () async {
+                    await s.selectAudioTrack(a.id);
+                    if (ctx.mounted) Navigator.pop(ctx);
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    _scheduleHide();
+    _playerFocus.requestFocus();
   }
 
   void _setSleep(int? minutes) {
@@ -623,21 +775,36 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
+  EpisodeItem? get _activeEpisode => session.currentEpisode ?? widget.currentEpisode;
+  MediaItem? get _activeSeries => widget.series ?? session.series;
+
+  /// Loads [episode] of [series] through the session's unified pipeline so the
+  /// loading frame, error/retry state, history and resume key all stay right.
+  Future<void> _playEpisode(MediaItem series, EpisodeItem episode) async {
+    _nextTimer?.cancel();
+    _nextTimer = null;
+    _completionLatched = false;
+    await session.start(
+      series,
+      episode: episode,
+      loader: () => CastleService.streams(series, episode: episode),
+    );
+  }
+
   Future<void> _maybeAutoplayNext() async {
     if (_nextTimer != null) return;
-    final series = widget.series;
+    final series = _activeSeries;
     if (series == null) return;
     final eps = series.episodes;
+    final current = _activeEpisode;
     final idx = eps.indexWhere(
-      (e) =>
-          e.season == widget.currentEpisode?.season &&
-          e.episode == widget.currentEpisode?.episode,
+      (e) => e.season == current?.season && e.episode == current?.episode,
     );
     if (idx < 0 || idx + 1 >= eps.length) return;
     final next = eps[idx + 1];
     _nextCountdown = 5;
     setState(() {});
-    _nextTimer = Timer.periodic(const Duration(seconds: 1), (t) async {
+    _nextTimer = Timer.periodic(const Duration(seconds: 1), (t) {
       if (!mounted) {
         t.cancel();
         return;
@@ -646,21 +813,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       if (_nextCountdown <= 0) {
         t.cancel();
         _nextTimer = null;
-        final streams = await CastleService.streams(series, episode: next);
-        if (streams.isEmpty || !mounted) return;
-        await session.open(
-          series,
-          streams.first.url,
-          headers: streams.first.headers,
-          qualities: streams,
-        );
-        setState(() {});
+        _playEpisode(series, next);
       }
     });
   }
 
   Future<void> _openEpisodes() async {
-    final series = widget.series;
+    final series = _activeSeries;
     if (series == null) return;
     await showModalBottomSheet(
       context: context,
@@ -675,8 +834,8 @@ class _PlayerScreenState extends State<PlayerScreen>
             itemBuilder: (_, i) {
               final ep = series.episodes[i];
               final active =
-                  ep.season == widget.currentEpisode?.season &&
-                  ep.episode == widget.currentEpisode?.episode;
+                  ep.season == _activeEpisode?.season &&
+                  ep.episode == _activeEpisode?.episode;
               return ListTile(
                 selected: active,
                 leading: ClipRRect(
@@ -708,20 +867,9 @@ class _PlayerScreenState extends State<PlayerScreen>
                 trailing: active
                     ? const Icon(Icons.equalizer_rounded, size: 18)
                     : const Icon(Icons.play_arrow_rounded, size: 18),
-                onTap: () async {
+                onTap: () {
                   Navigator.pop(ctx);
-                  final streams = await CastleService.streams(
-                    series,
-                    episode: ep,
-                  );
-                  if (streams.isEmpty || !mounted) return;
-                  await session.open(
-                    series,
-                    streams.first.url,
-                    headers: streams.first.headers,
-                    qualities: streams,
-                  );
-                  setState(() {});
+                  _playEpisode(series, ep);
                 },
               );
             },
@@ -729,6 +877,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         ),
       ),
     );
+    _scheduleHide();
+    _playerFocus.requestFocus();
   }
 
   Future<void> _openComments() async {
@@ -764,7 +914,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                     Text(c.text, style: const TextStyle(fontSize: 12.5)),
                     const SizedBox(height: 4),
                     Text(
-                      '${c.publishedTime}  ?  ${c.likeCount} likes  ?  ${c.replyCount} replies',
+                      '${c.publishedTime}  •  ${c.likeCount} likes  •  ${c.replyCount} replies',
                       style: const TextStyle(
                         fontSize: 10.5,
                         color: AppColors.muted,
@@ -832,24 +982,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   @override
   Widget build(BuildContext context) {
     final session = context.watch<PlayerSession>();
-    if (!session.allSourcesFailed) {
-      _closingExhausted = false;
-    } else if (!_closingExhausted) {
-      _closingExhausted = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('No working source found. Closing player.'),
-          ),
-        );
-        Navigator.of(context).pop();
-      });
-    }
     final size = MediaQuery.of(context).size;
     final pos = _scrubTarget ?? session.position;
     final dur = session.duration;
     final cue = session.activeCue();
+    final episode = _activeEpisode;
 
     return PopScope(
       canPop: false,
@@ -857,14 +994,21 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (didPop) return;
         _minimizeAndPop();
       },
-      child: Focus(
-        autofocus: true,
-        onKeyEvent: _onKeyEvent,
-        child: CallbackShortcuts(
-          bindings: _bindings(),
+      // CallbackShortcuts must sit *above* the focused subtree: key events
+      // travel up from the primary focus, so a Focus wrapping the shortcuts
+      // would swallow every binding before Shortcuts ever saw it.
+      child: CallbackShortcuts(
+        bindings: _bindings(),
+        child: Focus(
+          focusNode: _playerFocus,
+          autofocus: true,
+          onKeyEvent: _onKeyEvent,
           child: Scaffold(
             backgroundColor: Colors.black,
-            body: Stack(
+            body: Listener(
+              behavior: HitTestBehavior.translucent,
+              onPointerHover: _onHover,
+              child: Stack(
               fit: StackFit.expand,
               children: [
                 Listener(
@@ -1014,6 +1158,20 @@ class _PlayerScreenState extends State<PlayerScreen>
                           )
                         else
                           _loadingFrame(session),
+                        if (_showBuffering && session.hasVideo)
+                          const Positioned.fill(
+                            child: IgnorePointer(
+                              child: Center(
+                                child: SizedBox(
+                                  width: 44,
+                                  height: 44,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 3,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
                         if (cue != null && !_locked)
                           Positioned(
                             left: 24,
@@ -1178,10 +1336,10 @@ class _PlayerScreenState extends State<PlayerScreen>
                 ),
                 // Controls overlay
                 AnimatedOpacity(
-                  opacity: _controls && !_locked ? 1 : 0,
+                  opacity: _controls && !_locked && session.hasVideo ? 1 : 0,
                   duration: const Duration(milliseconds: 220),
                   child: IgnorePointer(
-                    ignoring: !_controls || _locked,
+                    ignoring: !_controls || _locked || !session.hasVideo,
                     child: Column(
                       children: [
                         Container(
@@ -1232,10 +1390,10 @@ class _PlayerScreenState extends State<PlayerScreen>
                                       Text(
                                         [
                                           session.item?.subtitle ?? '',
-                                          widget.currentEpisode != null
-                                              ? 'S${widget.currentEpisode!.season}E${widget.currentEpisode!.episode}'
+                                          episode != null
+                                              ? 'S${episode.season}E${episode.episode}'
                                               : '',
-                                        ].where((e) => e.isNotEmpty).join(' ? '),
+                                        ].where((e) => e.isNotEmpty).join(' • '),
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
                                         style: const TextStyle(
@@ -1448,7 +1606,20 @@ class _PlayerScreenState extends State<PlayerScreen>
                                         style: TextStyle(fontSize: 11.5),
                                       ),
                                     ),
-                                  if (widget.series != null)
+                                  if (session.audioTracks.length > 1)
+                                    TextButton.icon(
+                                      onPressed: _openAudioSheet,
+                                      icon: const Icon(
+                                        Icons.audiotrack_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text(
+                                        'Audio · ${audioTrackLabel(session.audioTracks.firstWhere((t) => t.id == session.audioTrackId, orElse: () => session.audioTracks.first))}',
+                                        style: const TextStyle(fontSize: 11.5),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  if (_activeSeries != null)
                                     TextButton.icon(
                                       onPressed: _openEpisodes,
                                       icon: const Icon(
@@ -1492,17 +1663,38 @@ class _PlayerScreenState extends State<PlayerScreen>
                                       () => _fitMode = _fitMode.next,
                                     ),
                                   ),
-                                  IconButton(
-                                    visualDensity: VisualDensity.compact,
-                                    icon: const Icon(
-                                      Icons.lock_outline_rounded,
-                                      size: 19,
+                                  if (_mobilePlatform)
+                                    IconButton(
+                                      visualDensity: VisualDensity.compact,
+                                      icon: const Icon(
+                                        Icons.lock_outline_rounded,
+                                        size: 19,
+                                      ),
+                                      onPressed: () => setState(() {
+                                        _locked = true;
+                                        _controls = false;
+                                      }),
+                                    )
+                                  else
+                                    ValueListenableBuilder<bool>(
+                                      valueListenable: DesktopWindow.fullScreen,
+                                      builder: (context, full, _) => IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        tooltip: full
+                                            ? 'Exit full screen (F11)'
+                                            : 'Full screen (F11)',
+                                        icon: Icon(
+                                          full
+                                              ? Icons.fullscreen_exit_rounded
+                                              : Icons.fullscreen_rounded,
+                                          size: 20,
+                                        ),
+                                        onPressed: () {
+                                          DesktopWindow.toggleFullScreen();
+                                          _scheduleHide();
+                                        },
+                                      ),
                                     ),
-                                    onPressed: () => setState(() {
-                                      _locked = true;
-                                      _controls = false;
-                                    }),
-                                  ),
                                 ],
                               ),
                             ],
@@ -1581,6 +1773,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                     ),
                   ),
               ],
+              ),
             ),
           ),
         ),
@@ -1592,6 +1785,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _adjustingBrightness = true;
 
   Widget _loadingFrame(PlayerSession session) {
+    final failed = session.error != null;
+    final phase = session.phaseLabel.isNotEmpty
+        ? session.phaseLabel
+        : (session.switchingSource ? 'Trying another source…' : 'Loading…');
     return Stack(
       fit: StackFit.expand,
       children: [
@@ -1602,92 +1799,102 @@ class _PlayerScreenState extends State<PlayerScreen>
           ),
         Container(color: Colors.black45),
         Center(
-          child: session.error != null
-              ? Padding(
+          child: failed
+              ? SingleChildScrollView(
                   padding: const EdgeInsets.all(24),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       const Icon(
-                        Icons.error_outline,
-                        size: 48,
+                        Icons.error_outline_rounded,
+                        size: 46,
                         color: AppColors.muted,
                       ),
                       const SizedBox(height: 10),
+                      const Text(
+                        'Playback failed',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 17,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
                       Text(
-                        'Playback failed.\n${session.error}',
+                        session.error!,
                         textAlign: TextAlign.center,
-                        style: const TextStyle(color: AppColors.muted),
+                        style: const TextStyle(
+                          color: AppColors.muted,
+                          fontSize: 12.5,
+                        ),
+                      ),
+                      if (session.switchingSource) ...[
+                        const SizedBox(height: 12),
+                        const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          FilledButton.icon(
+                            onPressed: () => session.retry(),
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
+                            label: const Text('Retry'),
+                          ),
+                          if (session.streams.length > 1)
+                            OutlinedButton.icon(
+                              onPressed: _switchSource,
+                              icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                              label: const Text('Switch source'),
+                            ),
+                          OutlinedButton.icon(
+                            onPressed: _minimizeAndPop,
+                            icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                            label: const Text('Back'),
+                          ),
+                        ],
                       ),
                     ],
                   ),
                 )
-              : const CircularProgressIndicator(),
-        ),
-        if (session.switchingSource)
-          Positioned(
-            top: MediaQuery.of(context).padding.top + 16,
-            left: 0,
-            right: 0,
-            child: Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: .65),
-                  borderRadius: BorderRadius.circular(99),
-                ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                      width: 12,
-                      height: 12,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    SizedBox(width: 8),
-                    Text(
-                      'Source failed - switching?',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
+              : Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const SizedBox(
+                        width: 38,
+                        height: 38,
+                        child: CircularProgressIndicator(strokeWidth: 3),
                       ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        if (session.error != null)
-          Positioned(
-            left: 24,
-            right: 24,
-            bottom: 90,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                OutlinedButton.icon(
-                  onPressed: () {
-                    session.error = null;
-                    session.bump();
-                    session.play();
-                  },
-                  icon: const Icon(Icons.refresh, size: 17),
-                  label: const Text('Retry'),
-                ),
-                if (session.streams.isNotEmpty) ...[
-                  const SizedBox(width: 10),
-                  FilledButton.icon(
-                    onPressed: _switchSource,
-                    icon: const Icon(Icons.swap_horiz, size: 17),
-                    label: const Text('Switch source'),
+                      const SizedBox(height: 16),
+                      Text(
+                        phase,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        _mobilePlatform
+                            ? 'This can take a few seconds.'
+                            : 'Press Esc to cancel',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: AppColors.muted,
+                        ),
+                      ),
+                    ],
                   ),
-                ],
-              ],
-            ),
-          ),
+                ),
+        ),
       ],
     );
   }
@@ -1727,26 +1934,34 @@ class _MorphPlayButton extends StatelessWidget {
   const _MorphPlayButton({required this.playing, required this.onTap});
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 260),
-        curve: Curves.easeOutBack,
-        width: 74,
-        height: 74,
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: .92),
-          borderRadius: BorderRadius.circular(playing ? 22 : 999),
-        ),
-        child: AnimatedSwitcher(
-          duration: const Duration(milliseconds: 180),
-          transitionBuilder: (child, anim) =>
-              ScaleTransition(scale: anim, child: child),
-          child: Icon(
-            playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-            key: ValueKey(playing),
-            size: 40,
-            color: Colors.black,
+    return Semantics(
+      button: true,
+      label: playing ? 'Pause' : 'Play',
+      child: Tooltip(
+        message: playing ? 'Pause (Space)' : 'Play (Space)',
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 260),
+            curve: Curves.easeOutBack,
+            width: 74,
+            height: 74,
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: .92),
+              borderRadius: BorderRadius.circular(playing ? 22 : 999),
+            ),
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 180),
+              transitionBuilder: (child, anim) =>
+                  ScaleTransition(scale: anim, child: child),
+              child: Icon(
+                playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                key: ValueKey(playing),
+                size: 40,
+                color: Colors.black,
+              ),
+            ),
           ),
         ),
       ),
@@ -1799,17 +2014,17 @@ class _VolumeControl extends StatelessWidget {
 
 class _PlayerSheet extends StatefulWidget {
   final PlayerSession session;
-  final List<SubtitleOption> subtitles;
   final void Function(int?) onSleep;
   final VoidCallback onPip;
   final VoidCallback onCast;
+  final VoidCallback onEscape;
   final VoidCallback onFit;
   const _PlayerSheet({
     required this.session,
-    required this.subtitles,
     required this.onSleep,
     required this.onPip,
     required this.onCast,
+    required this.onEscape,
     required this.onFit,
   });
   @override
@@ -1817,9 +2032,81 @@ class _PlayerSheet extends StatefulWidget {
 }
 
 class _PlayerSheetState extends State<_PlayerSheet> {
+  List<SubtitleOption> _subtitles = const [];
+  bool _subsLoading = false;
+  bool _subsFailed = false;
+  String _subsKey = '';
+
+  @override
+  void initState() {
+    super.initState();
+    widget.session.addListener(_onSession);
+    _loadSubs();
+  }
+
+  @override
+  void dispose() {
+    widget.session.removeListener(_onSession);
+    super.dispose();
+  }
+
+  void _onSession() {
+    if (!mounted) return;
+    final key = _mediaKey();
+    if (key != _subsKey) {
+      _loadSubs();
+      return;
+    }
+    setState(() {});
+  }
+
+  String _mediaKey() {
+    final item = widget.session.item;
+    final ep = widget.session.currentEpisode;
+    if (item == null) return '';
+    return '${item.id}|${ep?.season ?? ''}:${ep?.episode ?? ''}';
+  }
+
+  /// Loads subtitle options inside the sheet so opening the menu never waits
+  /// on the network. Failures show a retry row instead of an endless spinner.
+  Future<void> _loadSubs() async {
+    final key = _mediaKey();
+    _subsKey = key;
+    final item = widget.session.item;
+    if (item == null || !item.isMovieLike) {
+      _subtitles = const [];
+      _subsLoading = false;
+      _subsFailed = false;
+      if (mounted) setState(() {});
+      return;
+    }
+    _subsLoading = true;
+    _subsFailed = false;
+    if (mounted) setState(() {});
+    try {
+      final list = await CastleService.subtitles(
+        item,
+        episode: widget.session.currentEpisode,
+      ).timeout(const Duration(seconds: 15));
+      if (!mounted || key != _mediaKey()) return;
+      setState(() {
+        _subtitles = list;
+        _subsLoading = false;
+        _subsFailed = false;
+      });
+    } catch (_) {
+      if (!mounted || key != _mediaKey()) return;
+      setState(() {
+        _subsLoading = false;
+        _subsFailed = true;
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = widget.session;
+    final subtitles = _subtitles;
     return SafeArea(
       child: ListView(
         shrinkWrap: true,
@@ -1829,7 +2116,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
           Wrap(
             spacing: 8,
             children: [
-              for (final v in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0])
+              for (final v in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
                 ChoiceChip(
                   label: Text('${v}x'),
                   selected: s.speed == v,
@@ -1887,7 +2174,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                 },
               ),
           ],
-          if (s.capabilities.hasAudioTracks) ...[
+          if (s.audioTracks.isNotEmpty) ...[
             _title('Audio'),
             for (final a in s.audioTracks)
               ListTile(
@@ -1900,7 +2187,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                   size: 18,
                 ),
                 title: Text(
-                  (a.label ?? '').isEmpty ? (a.language ?? 'Track') : a.label!,
+                  audioTrackLabel(a),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1911,7 +2198,43 @@ class _PlayerSheetState extends State<_PlayerSheet> {
               ),
           ],
           _title('Subtitles'),
-          if (widget.subtitles.isEmpty)
+          if (_subsLoading)
+            const Padding(
+              padding: EdgeInsets.only(bottom: 8),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 8),
+                  Text(
+                    'Looking for subtitles…',
+                    style: TextStyle(color: AppColors.muted, fontSize: 12),
+                  ),
+                ],
+              ),
+            )
+          else if (_subsFailed)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Could not load the subtitle list.',
+                      style: TextStyle(color: AppColors.muted, fontSize: 12),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _loadSubs,
+                    child: const Text('Retry'),
+                  ),
+                ],
+              ),
+            )
+          else if (subtitles.isEmpty)
             const Padding(
               padding: EdgeInsets.only(bottom: 8),
               child: Text(
@@ -1926,22 +2249,50 @@ class _PlayerSheetState extends State<_PlayerSheet> {
               children: [
                 ChoiceChip(
                   label: const Text('Off'),
-                  selected: s.subtitleLang.isEmpty,
+                  selected: s.subtitleLang.isEmpty && !s.subtitleLoading,
                   onSelected: (_) {
                     s.clearSubtitle();
                     setState(() {});
                   },
                 ),
-                for (final sub in widget.subtitles)
+                for (final sub in subtitles)
                   ChoiceChip(
                     label: Text(sub.lang),
                     selected: s.subtitleLang == sub.lang,
-                    onSelected: (_) async {
-                      await s.loadSubtitle(sub);
-                      if (mounted) setState(() {});
-                    },
+                    onSelected: s.subtitleLoading
+                        ? null
+                        : (_) async {
+                            await s.loadSubtitle(sub);
+                            if (mounted) setState(() {});
+                          },
                   ),
               ],
+            ),
+          if (s.subtitleLoading)
+            const Padding(
+              padding: EdgeInsets.only(left: 2, bottom: 6),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 8),
+                  Text(
+                    'Loading subtitles…',
+                    style: TextStyle(color: AppColors.muted, fontSize: 11.5),
+                  ),
+                ],
+              ),
+            ),
+          if (s.subtitleError != null)
+            Padding(
+              padding: const EdgeInsets.only(left: 2, bottom: 6),
+              child: Text(
+                s.subtitleError!,
+                style: const TextStyle(color: Colors.redAccent, fontSize: 11.5),
+              ),
             ),
           if (s.cues.isNotEmpty) ...[
             const SizedBox(height: 8),

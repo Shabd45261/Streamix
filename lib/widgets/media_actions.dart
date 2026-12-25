@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -68,7 +69,6 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
   Future<void> _play({EpisodeItem? episode}) async {
     final session = context.read<PlayerSession>();
     final nav = Navigator.of(widget.hostContext);
-    final host = widget.hostContext;
 
     if (item.isMovieLike && item.type == 'series' && episode == null) {
       Navigator.pop(context);
@@ -77,59 +77,60 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
     }
 
     Navigator.pop(context);
-    showDialog(context: host, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-
-    var url = '';
-    var headers = <String, String>{};
-    var qualities = <StreamOption>[];
-    EpisodeItem? playedEpisode = episode;
-
-    try {
-      if (item.type == 'youtube' || item.type == 'short') {
-        if (item.streamUrl.isNotEmpty) {
-          url = item.streamUrl;
-        } else {
-          qualities = await YoutubeService.streamOptions(item.id);
-          if (qualities.isNotEmpty) url = qualities.first.url;
-        }
-      } else if (item.type == 'adult') {
-        if (item.streamUrl.isNotEmpty) {
-          url = item.streamUrl;
-          headers = {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'};
-        } else {
-        final streams = await PornHatService.streams(item.id);
-        if (streams.isNotEmpty) {
-          url = streams.first.url;
-          headers = streams.first.headers;
-          qualities = streams;
-        }
-        }
-      } else {
-        final extension = ProviderRegistry.instance.providerFromSource(item.source);
-        final streams = extension != null
-            ? await ProviderRegistry.instance.loadLinks(extension, item.id, episode?.data ?? item.streamUrl)
-            : await CastleService.streams(item, episode: episode);
-        if (streams.isNotEmpty) {
-          url = streams.first.url;
-          headers = streams.first.headers;
-          qualities = streams;
-        }
-      }
-    } catch (_) {}
-
-    if (host.mounted) Navigator.of(host, rootNavigator: true).pop();
-    if (url.isEmpty) {
-      _snack('No playable stream found right now.');
+    if (item.type == 'youtube') {
+      // The Watch page owns stream resolution and errors for YouTube items.
+      nav.push(MaterialPageRoute(builder: (_) => WatchPage(item: item)));
       return;
     }
-    await session.open(item, url, headers: headers, qualities: qualities, episode: playedEpisode);
-    if (host.mounted) {
-      nav.push(MaterialPageRoute(
-        builder: (_) => item.type == 'youtube'
-            ? WatchPage(item: item)
-            : PlayerScreen(series: item.type == 'series' ? item : null, currentEpisode: playedEpisode),
-      ));
+
+    final playedEpisode = episode;
+    final source = item.source;
+    final media = item;
+
+    // One unified pipeline: resolve on demand while the player is already on
+    // screen showing its loading frame, then connect with Retry on failure.
+    Future<List<StreamOption>> load() async {
+      if (media.type == 'short') {
+        if (media.streamUrl.isNotEmpty) {
+          return [StreamOption(url: media.streamUrl, label: 'Auto')];
+        }
+        return YoutubeService.streamOptions(media.id);
+      }
+      // Extension-sourced items must use the provider before any built-in
+      // type-based routing (a provider may tag items as adult, etc.).
+      final extension = ProviderRegistry.instance.providerFromSource(source);
+      if (extension != null) {
+        return ProviderRegistry.instance.loadLinks(
+          extension,
+          media.id,
+          episode?.data.isNotEmpty == true ? episode!.data : media.streamUrl,
+        );
+      }
+      if (media.type == 'adult') {
+        if (media.streamUrl.isNotEmpty) {
+          return [
+            StreamOption(
+              url: media.streamUrl,
+              label: 'Auto',
+              headers: const {
+                'Referer': 'https://fikfap.com/',
+                'Origin': 'https://fikfap.com',
+              },
+            ),
+          ];
+        }
+        return PornHatService.streams(media.id);
+      }
+      return CastleService.streams(media, episode: episode);
     }
+
+    unawaited(session.start(media, episode: playedEpisode, loader: load));
+    nav.push(MaterialPageRoute(
+      builder: (_) => PlayerScreen(
+        series: media.type == 'series' ? media : null,
+        currentEpisode: playedEpisode,
+      ),
+    ));
   }
 
   Future<void> _playNextEpisode() async {
@@ -140,11 +141,28 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
       Navigator.of(widget.hostContext).push(MaterialPageRoute(builder: (_) => DetailScreen(item: item)));
       return;
     }
+    // Extension series need the provider's own episode payload (Episode.data),
+    // which is not stored on the progress row; fetch the detail once to get it.
+    var data = '';
+    final extension = ProviderRegistry.instance.providerFromSource(item.source);
+    if (extension != null) {
+      try {
+        final detail = await ProviderRegistry.instance.load(extension, item.id);
+        for (final e in detail?.episodes ?? const <EpisodeItem>[]) {
+          if (e.season == progress.nextSeason && e.episode == progress.nextEpisode) {
+            data = e.data;
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
     final ep = EpisodeItem(
       id: '${item.id}:${progress.nextSeason}:${progress.nextEpisode}',
       title: progress.nextEpisodeTitle,
       season: progress.nextSeason,
       episode: progress.nextEpisode,
+      data: data,
     );
     await _play(episode: ep);
   }
@@ -186,7 +204,7 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
     final app = context.read<AppState>();
     final wasSaved = app.inWatchlist(item.id);
     await app.toggleWatchlist(SavedEntry.fromMedia(item));
-    _snack(wasSaved ? 'Removed from Watchlist.' : 'Added to Watchlist.');
+    _snack(wasSaved ? 'Removed from Library.' : 'Added to Library.');
     setState(() {});
   }
 
@@ -230,11 +248,11 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
 
     final actions = <Widget>[
       _action(Icons.play_arrow_rounded, 'Play', _play, accent),
-      _action(saved ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined, isYt ? (saved ? 'Remove from Watch later' : 'Save to Watch later') : (saved ? 'Remove from Watchlist' : 'Add to Watchlist'), _toggleWatchlist),
+      _action(saved ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined, saved ? 'Remove from Library' : 'Add to Library', _toggleWatchlist),
       _action(liked ? Icons.favorite : Icons.favorite_border, liked ? 'Unlike' : 'Like', _toggleLiked),
       _action(watched ? Icons.visibility_off_outlined : Icons.visibility_outlined, watched ? 'Mark as unwatched' : 'Mark as watched', _toggleWatched),
       _action(Icons.share_outlined, isYt ? 'Copy link' : 'Share link', _copyLink),
-      if (widget.source == 'library') _action(Icons.delete_outline, 'Remove from history', () async {
+      if (widget.source == 'history') _action(Icons.delete_outline, 'Remove from history', () async {
         await context.read<AppState>().removeHistory(item.id);
             if (mounted) Navigator.pop(context, true);
       }),

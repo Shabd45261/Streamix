@@ -1,4 +1,4 @@
-﻿import 'package:flutter/material.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
@@ -169,6 +169,10 @@ class _WatchPageState extends State<WatchPage> {
       _loading = true;
       _failed = false;
     });
+    // _open() also runs from initState/didUpdateWidget; yielding one microtask
+    // lets the first build finish before the session notifies its listeners.
+    await null;
+    if (!mounted) return;
     var ok = false;
     try {
       ok = await openWatch(context, widget.item, episode: _episode);
@@ -217,16 +221,9 @@ class _WatchPageState extends State<WatchPage> {
     Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 
-  SavedEntry _savedEntry(MediaItem m) => SavedEntry(
-        id: m.id,
-        title: m.title,
-        poster: m.poster,
-        type: m.type,
-        subtitle: m.subtitle,
-        channelName: m.channelName,
-        channelId: m.channelId,
-        savedAt: DateTime.now().millisecondsSinceEpoch,
-      );
+  /// One canonical saved record: keeps backend, stream URL, duration, views
+  /// and channel avatar so the title can be replayed from Library later.
+  SavedEntry _savedEntry(MediaItem m) => SavedEntry.fromMedia(m);
 
   String _shareLink(MediaItem m) {
     if (m.type == 'youtube' || m.type == 'short') return 'https://youtube.com/watch?v=${m.id}';
@@ -372,7 +369,7 @@ class _WatchPageState extends State<WatchPage> {
       spec.watch.entityLabel,
       if (item.type == 'series') 'Series',
       if (item.rating.isNotEmpty) item.rating,
-    ].join(' â€¢ ');
+    ].join('  •  ');
     final entityItems = item.channelId.isEmpty
         ? const <ShortItem>[]
         : _related
@@ -438,20 +435,33 @@ class _WatchPageState extends State<WatchPage> {
             onTap: () => app.toggleLiked(item.id, entry: _savedEntry(item)),
           ));
         case WatchAction.dislike:
-          buttons.add(_action(icon: Icons.thumb_down_outlined, label: 'Dislike', onTap: null, tooltip: 'Dislikes need a data-layer change'));
+          // Placeholder action: no dislike backend exists, so nothing is shown.
+          break;
         case WatchAction.save:
           buttons.add(_action(
             icon: saved ? Icons.bookmark : Icons.bookmark_add_outlined,
-            label: saved ? 'Saved' : 'Save',
+            label: saved ? 'In Library' : 'Add to Library',
             selected: saved,
-            onTap: () => app.toggleWatchlist(_savedEntry(item)),
+            onTap: () async {
+              final wasSaved = app.inWatchlist(item.id);
+              await app.toggleWatchlist(_savedEntry(item));
+              if (mounted) {
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(SnackBar(
+                    content: Text(wasSaved ? 'Removed from Library.' : 'Added to Library.'),
+                    duration: const Duration(seconds: 2),
+                  ));
+              }
+            },
           ));
         case WatchAction.share:
           buttons.add(_action(icon: Icons.share_outlined, label: 'Share', onTap: _share));
         case WatchAction.playlist:
           buttons.add(_action(icon: Icons.playlist_add, label: 'Playlist', onTap: _addToPlaylist));
         case WatchAction.download:
-          buttons.add(_action(icon: Icons.download_outlined, label: 'Download', onTap: null, tooltip: 'Downloads are not supported in this build'));
+          // Downloads are not supported in this build; do not show a dead chip.
+          break;
         case WatchAction.more:
           buttons.add(_action(icon: Icons.more_horiz, label: 'More', onTap: () => showMediaActions(context, item, source: 'watch')));
       }
@@ -479,7 +489,7 @@ class _WatchPageState extends State<WatchPage> {
       if (item.uploaded.isNotEmpty) item.uploaded,
       if (item.duration.isNotEmpty) item.duration,
       if (item.rating.isNotEmpty) item.rating,
-      if (item.genres.isNotEmpty) item.genres.take(2).join(' Â· '),
+      if (item.genres.isNotEmpty) item.genres.take(2).join('  ·  '),
     ];
     if (item.description.isEmpty && chips.isEmpty) return const SizedBox.shrink();
     return Container(
@@ -488,7 +498,7 @@ class _WatchPageState extends State<WatchPage> {
       decoration: BoxDecoration(color: scheme.surfaceContainerLow, borderRadius: const BorderRadius.all(Radius.circular(Radii.group))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         if (chips.isNotEmpty) ...[
-          Text(chips.join('   â€¢   '), style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+          Text(chips.join('    •    '), style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
           const SizedBox(height: Space.s),
         ],
         if (item.description.isNotEmpty)
@@ -684,11 +694,11 @@ class _WatchPageState extends State<WatchPage> {
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               LinearProgressIndicator(value: progress.fraction, minHeight: 4),
               const SizedBox(height: Space.s),
-              Text('${(progress.fraction * 100).round()}% watched  â€¢  last watched ${_ago(progress.updatedAt)}', style: const TextStyle(fontSize: 12)),
+              Text('${(progress.fraction * 100).round()}% watched   •   last watched ${_ago(progress.updatedAt)}', style: const TextStyle(fontSize: 12)),
               if (app.inWatchlist(item.id) || app.isLiked(item.id)) ...[
                 const SizedBox(height: Space.s),
                 Wrap(spacing: Space.s, runSpacing: Space.s, children: [
-                  if (app.inWatchlist(item.id)) ToggleChip(label: 'In watchlist', selected: true, onTap: () => app.removeFromWatchlist(item.id)),
+                  if (app.inWatchlist(item.id)) ToggleChip(label: 'In Library', selected: true, onTap: () => app.removeFromWatchlist(item.id)),
                   if (app.isLiked(item.id)) ToggleChip(label: 'Liked', selected: true, onTap: () => app.toggleLiked(item.id)),
                 ]),
               ],
@@ -759,7 +769,7 @@ class _WatchPageState extends State<WatchPage> {
               const SizedBox(width: Space.m),
               Expanded(
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                  Text('S${ep.season} E${ep.episode} â€¢ ${ep.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                  Text('S${ep.season} E${ep.episode}  •  ${ep.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
                   const SizedBox(height: Space.xxs),
                   Text(ep.description.isEmpty ? 'Tap to play this episode' : ep.description, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 11.5)),
                   if (progress != null) ...[
@@ -974,7 +984,7 @@ class _WatchPageState extends State<WatchPage> {
       items: [
         const PopupMenuItem(value: 'next', child: Text('Play next')),
         const PopupMenuItem(value: 'queue', child: Text('Add to queue')),
-        PopupMenuItem(value: 'save', child: Text(saved ? 'Remove from watchlist' : 'Add to watchlist')),
+        PopupMenuItem(value: 'save', child: Text(saved ? 'Remove from Library' : 'Add to Library')),
         const PopupMenuItem(value: 'share', child: Text('Share')),
         const PopupMenuItem(value: 'hide', child: Text('Not interested')),
       ],
@@ -1057,7 +1067,7 @@ class _WatchPageState extends State<WatchPage> {
     await session.open(
       MediaItem(
         id: 'trailer-$videoId',
-        title: '${_item.title} â€” Trailer',
+        title: '${_item.title} — Trailer',
         type: 'youtube',
         poster: 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg',
         channelName: _item.channelName,
@@ -1224,7 +1234,7 @@ class _RelatedRowState extends State<_RelatedRow> {
     final app = context.watch<AppState>();
     final scheme = Theme.of(context).colorScheme;
     final progress = app.progressFor(m.id);
-    final meta = [m.channelName, m.views, m.uploaded].where((e) => e.isNotEmpty).join(' â€¢ ');
+    final meta = [m.channelName, m.views, m.uploaded].where((e) => e.isNotEmpty).join('  •  ');
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),

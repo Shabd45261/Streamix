@@ -9,7 +9,7 @@ import 'app_state.dart';
 import 'models.dart';
 import 'player/player_controller.dart';
 import 'services/feed_engine.dart';
-import 'services/youtube.dart';
+import 'services/playback_resolver.dart';
 import 'utils/chapters.dart';
 
 class SubtitleCue {
@@ -39,15 +39,18 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   bool switchingSource = false;
   bool allSourcesFailed = false;
   bool _recovering = false;
-  bool _pausedForAd = false;
 
   static const _ua = 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
 
   List<VideoAudioTrack> audioTracks = [];
   String? audioTrackId;
+  String? _audioPreferred;
 
   String subtitleLang = '';
   List<SubtitleCue> cues = [];
+  SubtitleOption? _subtitleOption;
+  bool subtitleLoading = false;
+  String? subtitleError;
   Duration captionOffset = Duration.zero;
   double subtitleSize = 14;
   Color subtitleColor = Colors.white;
@@ -70,7 +73,18 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   // UI code uses these (and buildSurface/playbackTicker) instead of touching
   // the engine controller.
 
-  static const _silent = _SilentListenable();
+  final _PlaybackTicker _ticker = _PlaybackTicker();
+
+  /// Serial number of the latest [open]/[start] call. Older attempts bail out
+  /// as soon as a newer request supersedes them, so double taps never race.
+  int _openSerial = 0;
+  Future<void> Function()? _retryAction;
+
+  /// Label shown on the loading frame while sources are resolved/connected.
+  String phaseLabel = '';
+
+  /// The series being watched, when the current title is an episode.
+  MediaItem? get series => currentEpisode != null ? item : null;
 
   @override
   PlayerCapabilities get capabilities => PlayerCapabilities(
@@ -118,7 +132,7 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   bool get muted => _muted;
 
   @override
-  Listenable get playbackTicker => controller ?? _silent;
+  Listenable get playbackTicker => _ticker;
 
   @override
   Size get videoSize => controller?.value.size ?? Size.zero;
@@ -139,6 +153,88 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   String _resumeKey(MediaItem media, EpisodeItem? episode) =>
       episode == null ? 'pos_${media.id}' : 'pos_${media.id}_${episode.season}_${episode.episode}';
 
+  /// Resolves streams for [media] (showing a loading state right away) and
+  /// plays the first working one. Failure keeps the error/retry state instead
+  /// of silently leaving the player empty.
+  Future<void> start(
+    MediaItem media, {
+    EpisodeItem? episode,
+    required Future<List<StreamOption>> Function() loader,
+    Duration? startAt,
+    bool recordHistory = true,
+  }) async {
+    final serial = ++_openSerial;
+    _saveTimer?.cancel();
+    _savePosition();
+    if (controller != null) {
+      final old = controller;
+      controller = null;
+      try {
+        await old!.dispose();
+      } catch (_) {}
+    }
+    final sameItem = item?.id == media.id && currentEpisode?.season == episode?.season && currentEpisode?.episode == episode?.episode;
+    item = media;
+    currentEpisode = episode;
+    streams = [];
+    streamIndex = -1;
+    streamUrl = '';
+    loading = true;
+    error = null;
+    switchingSource = false;
+    allSourcesFailed = false;
+    resumePrompt = false;
+    resumePosition = Duration.zero;
+    phaseLabel = 'Finding sources…';
+    if (!sameItem) {
+      cues = [];
+      subtitleLang = '';
+      _subtitleOption = null;
+      subtitleError = null;
+    }
+    _retryAction = () => start(media, episode: episode, loader: loader, startAt: startAt, recordHistory: recordHistory);
+    notifyListeners();
+
+    List<StreamOption> options;
+    try {
+      options = await loader().timeout(const Duration(seconds: 75));
+    } catch (e) {
+      debugPrint('[player] stream lookup failed: $e');
+      options = const [];
+    }
+    if (serial != _openSerial) return;
+    if (options.isEmpty) {
+      loading = false;
+      allSourcesFailed = true;
+      phaseLabel = '';
+      error = 'No working source was found for this title.';
+      notifyListeners();
+      return;
+    }
+    await open(
+      media,
+      options.first.url,
+      headers: options.first.headers,
+      qualities: options,
+      episode: episode,
+      startAt: startAt,
+      recordHistory: recordHistory,
+    );
+  }
+
+  /// Retries the last failed [start]/[open] attempt.
+  Future<void> retry() async {
+    final action = _retryAction;
+    if (action != null) {
+      await action();
+      return;
+    }
+    if (item != null && streams.isNotEmpty) {
+      final s = streams[streamIndex >= 0 && streamIndex < streams.length ? streamIndex : 0];
+      await open(item!, s.url, headers: s.headers, qualities: streams, episode: currentEpisode, recordHistory: false);
+    }
+  }
+
   Future<void> open(
     MediaItem media,
     String url, {
@@ -148,25 +244,25 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     Duration? startAt,
     bool recordHistory = true,
   }) async {
+    final serial = ++_openSerial;
     _saveTimer?.cancel();
     _savePosition();
     if (controller != null) {
-      await controller!.dispose();
+      final old = controller;
       controller = null;
+      try {
+        await old!.dispose();
+      } catch (_) {}
     }
+    final previousItemId = item?.id;
+    final previousEpisodeKey = currentEpisode == null ? '' : '${currentEpisode!.season}:${currentEpisode!.episode}';
+    final nextEpisodeKey = episode == null ? '' : '${episode.season}:${episode.episode}';
     item = media;
     currentEpisode = episode;
     FeedEngine.instance.recordOpen(FeedEngine.profileForType(media.type), id: media.id, title: media.title, channel: media.channelName);
-    // Pre-roll ad for every video play (not shorts, not trailers, not internal source switches).
-    if (recordHistory && !media.id.startsWith('trailer-')) {
-      appState.maybeTriggerVideoAd(
-        media.type,
-        episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id,
-      );
-    }
     if (recordHistory && !media.id.startsWith('trailer-')) {
       final historyId = episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id;
-      final historyTitle = episode != null ? '${media.title} ? S${episode.season}E${episode.episode}' : media.title;
+      final historyTitle = episode != null ? '${media.title} • S${episode.season}E${episode.episode}' : media.title;
       appState.addHistory(
         HistoryEntry(
           id: historyId,
@@ -199,14 +295,20 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     allSourcesFailed = false;
     resumePrompt = false;
     resumePosition = Duration.zero;
-    cues = [];
-    subtitleLang = '';
+    phaseLabel = 'Connecting to source…';
+    if (previousItemId != media.id || previousEpisodeKey != nextEpisodeKey) {
+      cues = [];
+      subtitleLang = '';
+      _subtitleOption = null;
+      subtitleError = null;
+    }
     notifyListeners();
 
     final tried = <int>{};
     var index = streamIndex;
     Object? lastError;
     while (index >= 0) {
+      if (serial != _openSerial) return;
       tried.add(index);
       VideoPlayerController? candidate;
       try {
@@ -218,6 +320,12 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
                 httpHeaders: {'User-Agent': _ua, ...source.headers},
               );
         await candidate.initialize().timeout(const Duration(seconds: 15));
+        if (serial != _openSerial) {
+          try {
+            await candidate.dispose();
+          } catch (_) {}
+          return;
+        }
         await candidate.setVolume(_muted ? 0 : _volume);
         controller = candidate;
         streamIndex = index;
@@ -226,10 +334,8 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
         _sp ??= await SharedPreferences.getInstance();
         final memoryId = episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id;
         final savedSpeed = _sp?.getDouble('speed_$memoryId');
-        if (savedSpeed != null && savedSpeed >= .25 && savedSpeed <= 3) {
-          speed = savedSpeed;
-          await candidate.setPlaybackSpeed(savedSpeed);
-        }
+        speed = (savedSpeed != null && savedSpeed >= .25 && savedSpeed <= 3) ? savedSpeed : 1.0;
+        if (speed != 1.0) await candidate.setPlaybackSpeed(speed);
         if (startAt != null && startAt > Duration.zero) {
           await candidate.seekTo(startAt);
         } else {
@@ -240,56 +346,68 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
           }
         }
         await candidate.play();
-        // Don't play behind a pre-roll ad; resume as soon as it closes.
-        if (appState.showAd) {
-          await candidate.pause();
-          _pausedForAd = true;
-          appState.addListener(_resumeAfterAd);
-        }
         await loadAudioTracks();
         final savedAudio = _sp?.getString('audio_$memoryId');
-        if (savedAudio != null && audioTracks.any((t) => t.id == savedAudio) && savedAudio != audioTrackId) {
-          await selectAudioTrack(savedAudio);
+        if (savedAudio != null && audioTracks.isNotEmpty && savedAudio != audioTrackId) {
+          final match = audioTracks.where((t) => t.id == savedAudio || audioKey(t) == savedAudio);
+          if (match.isNotEmpty) await selectAudioTrack(match.first.id);
+        }
+        if (_subtitleOption != null) {
+          unawaited(loadSubtitle(_subtitleOption!, quiet: true));
         }
         _startSaveTimer();
         error = null;
         break;
       } catch (e) {
         lastError = e;
-        await candidate?.dispose();
+        try {
+          await candidate?.dispose();
+        } catch (_) {}
       }
-      // Try at most 4 sources automatically on the first open.
+      if (serial != _openSerial) return;
+      // Try at most 3 sources automatically on the first open.
       if (tried.length >= 3) break;
       index = _nextCandidate(index, tried);
       if (index >= 0) {
         switchingSource = true;
+        phaseLabel = 'Connecting to source ${tried.length + 1}…';
         notifyListeners();
         await Future<void>.delayed(const Duration(milliseconds: 200));
       }
     }
+    if (serial != _openSerial) return;
     if (controller == null) {
-      error = lastError?.toString() ?? 'Playback failed.';
+      error = _friendlyError(lastError);
       allSourcesFailed = true;
     }
     switchingSource = false;
     loading = false;
+    phaseLabel = '';
     notifyListeners();
   }
 
-  /// Opens a feed item from inside the player (the "Up next" list).
-  Future<bool> openMedia(MediaItem media) async {
-    var url = media.streamUrl;
-    var qualities = const <StreamOption>[];
-    if (url.isEmpty && media.id.isNotEmpty) {
-      qualities = await YoutubeService.streamOptions(media.id);
-      if (qualities.isNotEmpty) url = qualities.first.url;
+  String _friendlyError(Object? e) {
+    final raw = e?.toString() ?? '';
+    final lower = raw.toLowerCase();
+    if (lower.contains('timeout') || lower.contains('timed out')) {
+      return 'The source took too long to respond.';
     }
-    if (url.isEmpty) return false;
-    final headers = url.contains('fikfap') || media.type == 'adult'
-        ? {'Referer': 'https://fikfap.com/', 'Origin': 'https://fikfap.com'}
-        : <String, String>{};
-    await open(media, url, headers: headers, qualities: qualities);
-    return true;
+    if (lower.contains('socket') || lower.contains('network') || lower.contains('failed host lookup') || lower.contains('connection')) {
+      return 'Could not reach the source. Check your connection and try again.';
+    }
+    if (lower.contains('403') || lower.contains('401')) {
+      return 'The source refused this stream (it may be geo-blocked or expired).';
+    }
+    if (lower.contains('404')) return 'The source no longer has this stream.';
+    return raw.length > 180 ? '${raw.substring(0, 180)}…' : (raw.isEmpty ? 'Playback failed.' : raw);
+  }
+
+  /// Opens a feed item from inside the player (the "Up next" list) through
+  /// the same resolver as every other entry point, so extension and adult
+  /// items resolve with their proper backend/headers.
+  Future<bool> openMedia(MediaItem media) async {
+    await start(media, loader: () => resolveStreams(media));
+    return hasVideo;
   }
 
   int _nextCandidate(int from, Set<int> tried) {
@@ -301,6 +419,7 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   }
 
   void _onTick() {
+    _ticker.tick();
     final c = controller;
     if (c == null) return;
     if (c.value.hasError && !_recovering && !switchingSource) {
@@ -342,13 +461,22 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
       streamIndex = next;
       streamUrl = streams[next].url;
       candidate.addListener(_onTick);
+      await candidate.setVolume(_muted ? 0 : _volume);
+      if (speed != 1.0) await candidate.setPlaybackSpeed(speed);
       if (position > Duration.zero) await candidate.seekTo(position);
       await candidate.play();
+      await loadAudioTracks();
+      if (_audioPreferred != null && audioTracks.isNotEmpty) {
+        final match = audioTracks.where((t) => audioKey(t) == _audioPreferred || t.id == _audioPreferred);
+        if (match.isNotEmpty) await selectAudioTrack(match.first.id);
+      }
       switchingSource = false;
       notifyListeners();
       return;
     } catch (_) {
-      await candidate?.dispose();
+      try {
+        await candidate?.dispose();
+      } catch (_) {}
     }
     await _recover(position, tried);
   }
@@ -362,21 +490,35 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
 
   Future<void> loadAudioTracks() async {
     try {
-      audioTracks = await controller?.getAudioTracks() ?? [];
-      audioTrackId = audioTracks.isNotEmpty ? audioTracks.first.id : null;
+      final tracks = await controller?.getAudioTracks() ?? const <VideoAudioTrack>[];
+      audioTracks = tracks;
+      final selected = tracks.where((t) => t.isSelected);
+      audioTrackId = selected.isNotEmpty ? selected.first.id : (tracks.isNotEmpty ? tracks.first.id : null);
     } catch (_) {
       audioTracks = [];
+      audioTrackId = null;
     }
+    notifyListeners();
   }
+
+  /// Stable description of an audio track across stream switches (track ids
+  /// from ExoPlayer are per-session, language/codec/label are not).
+  static String audioKey(VideoAudioTrack t) =>
+      '${t.language ?? ''}|${t.label ?? ''}|${t.codec ?? ''}';
 
   Future<void> selectAudioTrack(String id) async {
     try {
+      final match = audioTracks.where((t) => t.id == id);
+      final key = match.isNotEmpty ? audioKey(match.first) : id;
       await controller?.selectAudioTrack(id);
       audioTrackId = id;
+      _audioPreferred = key;
       final memory = _memoryId;
-      if (memory != null) _sp?.setString('audio_$memory', id);
+      if (memory != null) _sp?.setString('audio_$memory', key);
       notifyListeners();
-    } catch (_) {}
+    } catch (e) {
+      debugPrint('[player] audio track switch failed: $e');
+    }
   }
 
   Future<void> switchStream(int index) async {
@@ -389,18 +531,33 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     notifyListeners();
   }
 
-  Future<void> loadSubtitle(SubtitleOption option) async {
+  Future<void> loadSubtitle(SubtitleOption option, {bool quiet = false}) async {
+    subtitleLoading = true;
+    if (!quiet) subtitleError = null;
+    notifyListeners();
     try {
       final res = await http.get(Uri.parse(option.url), headers: const {'User-Agent': 'Mozilla/5.0'}).timeout(const Duration(seconds: 12));
-      cues = parseSubtitles(res.body);
+      final parsed = parseSubtitles(res.body);
+      if (parsed.isEmpty) throw StateError('empty subtitle');
+      cues = parsed;
       subtitleLang = option.lang;
+      _subtitleOption = option;
+      subtitleError = null;
+      subtitleLoading = false;
       notifyListeners();
-    } catch (_) {}
+    } catch (_) {
+      subtitleLoading = false;
+      subtitleError = 'Could not load $option.lang subtitles.';
+      notifyListeners();
+    }
   }
 
   void clearSubtitle() {
     cues = [];
     subtitleLang = '';
+    _subtitleOption = null;
+    subtitleError = null;
+    subtitleLoading = false;
     notifyListeners();
   }
 
@@ -521,7 +678,6 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     }
     await _savePosition();
     _saveTimer?.cancel();
-    _detachAdResume();
     await controller?.dispose();
     controller = null;
     item = null;
@@ -530,24 +686,6 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     allSourcesFailed = false;
     error = null;
     notifyListeners();
-  }
-
-  /// Resumes the video once the pre-roll ad overlay closes, so an ad never
-  /// leaves playback stuck on a paused frame.
-  void _resumeAfterAd() {
-    if (appState.showAd || !_pausedForAd) return;
-    _detachAdResume();
-    final c = controller;
-    if (c != null && c.value.isInitialized && !c.value.isPlaying) {
-      c.play();
-      notifyListeners();
-    }
-  }
-
-  void _detachAdResume() {
-    if (!_pausedForAd) return;
-    _pausedForAd = false;
-    appState.removeListener(_resumeAfterAd);
   }
 
   @override
@@ -644,18 +782,62 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   @override
   void dispose() {
     _saveTimer?.cancel();
-    _detachAdResume();
     _savePosition();
     controller?.dispose();
     super.dispose();
   }
 }
 
-/// A [Listenable] that never fires, for when no engine controller exists.
-class _SilentListenable implements Listenable {
-  const _SilentListenable();
+/// Stable ticker that survives controller swaps (source failover, quality
+/// changes): the session calls [tick] from whichever engine controller is
+/// currently attached, so player UI never goes stale after a swap.
+class _PlaybackTicker implements Listenable {
+  final List<VoidCallback> _listeners = [];
   @override
-  void addListener(VoidCallback listener) {}
+  void addListener(VoidCallback listener) => _listeners.add(listener);
   @override
-  void removeListener(VoidCallback listener) {}
+  void removeListener(VoidCallback listener) => _listeners.remove(listener);
+  void tick() {
+    for (final l in List<VoidCallback>.of(_listeners)) {
+      l();
+    }
+  }
+}
+
+/// Human-readable language name for an audio track (ISO 639-1/2 codes).
+String audioLanguageName(String? raw) {
+  final code = (raw ?? '').trim().toLowerCase();
+  if (code.isEmpty) return '';
+  final primary = code.split(RegExp(r'[-_]')).first;
+  const names = {
+    'en': 'English', 'eng': 'English', 'hi': 'Hindi', 'hin': 'Hindi',
+    'es': 'Spanish', 'spa': 'Spanish', 'fr': 'French', 'fre': 'French', 'fra': 'French',
+    'de': 'German', 'ger': 'German', 'deu': 'German', 'it': 'Italian', 'ita': 'Italian',
+    'pt': 'Portuguese', 'por': 'Portuguese', 'ru': 'Russian', 'rus': 'Russian',
+    'ja': 'Japanese', 'jpn': 'Japanese', 'jap': 'Japanese', 'ko': 'Korean', 'kor': 'Korean',
+    'zh': 'Chinese', 'chi': 'Chinese', 'zho': 'Chinese', 'ar': 'Arabic', 'ara': 'Arabic',
+    'ta': 'Tamil', 'tam': 'Tamil', 'te': 'Telugu', 'tel': 'Telugu', 'ml': 'Malayalam', 'mal': 'Malayalam',
+    'kn': 'Kannada', 'kan': 'Kannada', 'mr': 'Marathi', 'mar': 'Marathi', 'bn': 'Bengali', 'ben': 'Bengali',
+    'gu': 'Gujarati', 'guj': 'Gujarati', 'pa': 'Punjabi', 'pan': 'Punjabi', 'ur': 'Urdu', 'urd': 'Urdu',
+    'tr': 'Turkish', 'tur': 'Turkish', 'id': 'Indonesian', 'ind': 'Indonesian', 'th': 'Thai', 'tha': 'Thai',
+    'vi': 'Vietnamese', 'vie': 'Vietnamese', 'nl': 'Dutch', 'dut': 'Dutch', 'nld': 'Dutch',
+    'pl': 'Polish', 'pol': 'Polish', 'sv': 'Swedish', 'swe': 'Swedish', 'uk': 'Ukrainian', 'ukr': 'Ukrainian',
+    'und': '',
+  };
+  return names[primary] ?? names[code] ?? raw!.trim();
+}
+
+/// Best display label for an audio track: label, language name, then codec.
+String audioTrackLabel(VideoAudioTrack t) {
+  final label = (t.label ?? '').trim();
+  final lang = audioLanguageName(t.language);
+  if (label.isNotEmpty) {
+    // Avoid "English • English" when the label already repeats the language.
+    if (lang.isNotEmpty && label.toLowerCase() == lang.toLowerCase()) return label;
+    return label;
+  }
+  if (lang.isNotEmpty) return lang;
+  final codec = (t.codec ?? '').trim();
+  if (codec.isNotEmpty) return codec.toUpperCase();
+  return 'Audio track';
 }

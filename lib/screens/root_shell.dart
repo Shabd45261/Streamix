@@ -398,9 +398,6 @@ class _RootShellState extends State<RootShell> {
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
-        // A running ad owns the screen: back must not skip it, navigate the
-        // page behind it, or exit the app.
-        if (context.read<AppState>().showAd) return;
         final nav = Navigator.of(context);
         if (nav.canPop()) {
           nav.maybePop();
@@ -448,7 +445,7 @@ class _RootShellState extends State<RootShell> {
                       snapshot: _oldFrame,
                       origin: _revealOrigin,
                       onCompleted: _endReveal,
-                      child: RepaintBoundary(key: _contentKey, child: ExcludeFocus(excluding: app.showAd, child: content)),
+                      child: RepaintBoundary(key: _contentKey, child: content),
                     ),
                   ),
                 ),

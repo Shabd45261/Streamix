@@ -1,8 +1,31 @@
 #include "flutter_window.h"
 
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
+
 #include <optional>
+#include <utility>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+bool ReadBoolArgument(const flutter::EncodableValue* arguments,
+                      const char* key,
+                      bool fallback) {
+  if (arguments == nullptr) return fallback;
+  if (const bool* direct = std::get_if<bool>(arguments)) return *direct;
+  if (const flutter::EncodableMap* map =
+          std::get_if<flutter::EncodableMap>(arguments)) {
+    auto it = map->find(flutter::EncodableValue(key));
+    if (it != map->end()) {
+      if (const bool* value = std::get_if<bool>(&it->second)) return *value;
+    }
+  }
+  return fallback;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -27,6 +50,15 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "streamix/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) { HandleWindowMethod(call, std::move(result)); });
+
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
@@ -40,11 +72,84 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  window_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
 
   Win32Window::OnDestroy();
+}
+
+void FlutterWindow::HandleWindowMethod(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const std::string& method = call.method_name();
+  if (method == "setFullScreen") {
+    const bool full =
+        ReadBoolArgument(call.arguments(), "fullScreen", !is_full_screen_);
+    SetFullScreen(full);
+    result->Success(flutter::EncodableValue(is_full_screen_));
+  } else if (method == "toggleFullScreen") {
+    SetFullScreen(!is_full_screen_);
+    result->Success(flutter::EncodableValue(is_full_screen_));
+  } else if (method == "isFullScreen") {
+    result->Success(flutter::EncodableValue(is_full_screen_));
+  } else {
+    result->NotImplemented();
+  }
+}
+
+void FlutterWindow::SetFullScreen(bool full_screen) {
+  HWND hwnd = GetHandle();
+  if (!hwnd || full_screen == is_full_screen_) return;
+
+  if (full_screen) {
+    // Remember everything needed to put the window back exactly where it was.
+    windowed_placement_.length = sizeof(WINDOWPLACEMENT);
+    GetWindowPlacement(hwnd, &windowed_placement_);
+    windowed_style_ = GetWindowLongPtr(hwnd, GWL_STYLE);
+    windowed_ex_style_ = GetWindowLongPtr(hwnd, GWL_EXSTYLE);
+
+    // Cover the whole monitor the window lives on, not just its work area
+    // (the work area is what leaves the taskbar visible).
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{};
+    info.cbSize = sizeof(MONITORINFO);
+    GetMonitorInfo(monitor, &info);
+    const RECT monitor_rect = info.rcMonitor;
+
+    // A maximized window keeps its zoomed placement even after its frame is
+    // removed, so restore it first and let the explicit bounds below win.
+    if (IsZoomed(hwnd) || IsIconic(hwnd)) {
+      ShowWindow(hwnd, SW_RESTORE);
+    }
+
+    // Borderless popup, topmost while fullscreen so it also covers the
+    // taskbar. WS_EX_APPWINDOW keeps the window on the taskbar.
+    SetWindowLongPtr(hwnd, GWL_STYLE,
+                     (windowed_style_ & ~WS_OVERLAPPEDWINDOW) | WS_POPUP |
+                         WS_VISIBLE);
+    SetWindowLongPtr(hwnd, GWL_EXSTYLE,
+                     (windowed_ex_style_ & ~WS_EX_CLIENTEDGE) |
+                         WS_EX_APPWINDOW);
+    SetWindowPos(hwnd, HWND_TOPMOST, monitor_rect.left, monitor_rect.top,
+                 monitor_rect.right - monitor_rect.left,
+                 monitor_rect.bottom - monitor_rect.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    SetForegroundWindow(hwnd);
+    is_full_screen_ = true;
+  } else {
+    is_full_screen_ = false;
+    SetWindowLongPtr(hwnd, GWL_STYLE, windowed_style_);
+    SetWindowLongPtr(hwnd, GWL_EXSTYLE, windowed_ex_style_);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    // Restore size, position and maximized state in one go.
+    SetWindowPlacement(hwnd, &windowed_placement_);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    SetForegroundWindow(hwnd);
+  }
 }
 
 LRESULT

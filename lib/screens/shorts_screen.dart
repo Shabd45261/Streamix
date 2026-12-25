@@ -202,6 +202,7 @@ class _ShortsScreenState extends State<ShortsScreen> {
           channelAvatar: item.channelAvatar,
           views: item.views,
           isShort: true,
+          source: item.source,
         ),
         forProfile: profile,
       );

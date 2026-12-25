@@ -63,6 +63,11 @@ class HistoryEntry {
   final String views;
   final String duration;
   final bool isShort;
+
+  /// Backend that produced the item (`ext:<provider>` for a CloudStream
+  /// extension, empty for built-in scrapers). Needed to replay an extension
+  /// title from History after an app restart.
+  final String source;
   const HistoryEntry({
     required this.id,
     required this.title,
@@ -77,6 +82,7 @@ class HistoryEntry {
     this.views = '',
     this.duration = '',
     this.isShort = false,
+    this.source = '',
   });
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -92,6 +98,7 @@ class HistoryEntry {
         'views': views,
         'duration': duration,
         'isShort': isShort,
+        'source': source,
       };
   factory HistoryEntry.fromJson(Map<String, dynamic> j) => HistoryEntry(
         id: j['id'] ?? '',
@@ -107,6 +114,7 @@ class HistoryEntry {
         views: j['views'] ?? '',
         duration: j['duration'] ?? '',
         isShort: j['isShort'] ?? (j['type'] == 'short'),
+        source: j['source'] ?? '',
       );
 }
 
@@ -120,6 +128,15 @@ class SavedEntry {
   final String channelName;
   final String channelId;
   final int savedAt;
+
+  /// Backend + stream info kept so a saved title can be played again from
+  /// Library after an app restart (extension items, direct-URL items,
+  /// YouTube / Shorts links). Older rows default to empty strings.
+  final String source;
+  final String streamUrl;
+  final String duration;
+  final String views;
+  final String channelAvatar;
   const SavedEntry({
     required this.id,
     required this.title,
@@ -129,6 +146,11 @@ class SavedEntry {
     this.channelName = '',
     this.channelId = '',
     this.savedAt = 0,
+    this.source = '',
+    this.streamUrl = '',
+    this.duration = '',
+    this.views = '',
+    this.channelAvatar = '',
   });
 
   factory SavedEntry.fromHistory(HistoryEntry h) => SavedEntry(
@@ -140,6 +162,11 @@ class SavedEntry {
         channelName: h.channelName,
         channelId: h.channelId,
         savedAt: DateTime.now().millisecondsSinceEpoch,
+        source: h.source,
+        streamUrl: h.streamUrl,
+        duration: h.duration,
+        views: h.views,
+        channelAvatar: h.channelAvatar,
       );
 
   factory SavedEntry.fromMedia(MediaItem m) => SavedEntry(
@@ -151,6 +178,11 @@ class SavedEntry {
         channelName: m.channelName,
         channelId: m.channelId,
         savedAt: DateTime.now().millisecondsSinceEpoch,
+        source: m.source,
+        streamUrl: m.streamUrl,
+        duration: m.duration,
+        views: m.views,
+        channelAvatar: m.channelAvatar,
       );
 
   MediaItem toMedia() => MediaItem(
@@ -162,6 +194,11 @@ class SavedEntry {
         subtitle: subtitle,
         channelName: channelName,
         channelId: channelId,
+        source: source,
+        streamUrl: streamUrl,
+        duration: duration,
+        views: views,
+        channelAvatar: channelAvatar,
       );
 
   Map<String, dynamic> toJson() => {
@@ -173,6 +210,11 @@ class SavedEntry {
         'channelName': channelName,
         'channelId': channelId,
         'savedAt': savedAt,
+        'source': source,
+        'streamUrl': streamUrl,
+        'duration': duration,
+        'views': views,
+        'channelAvatar': channelAvatar,
       };
   factory SavedEntry.fromJson(Map<String, dynamic> j) => SavedEntry(
         id: j['id'] ?? '',
@@ -183,6 +225,11 @@ class SavedEntry {
         channelName: j['channelName'] ?? '',
         channelId: j['channelId'] ?? '',
         savedAt: j['savedAt'] ?? 0,
+        source: j['source'] ?? '',
+        streamUrl: j['streamUrl'] ?? '',
+        duration: j['duration'] ?? '',
+        views: j['views'] ?? '',
+        channelAvatar: j['channelAvatar'] ?? '',
       );
 }
 
@@ -206,6 +253,13 @@ class WatchEntry {
   final int nextEpisode;
   final String nextEpisodeTitle;
 
+  /// Backend + payload of the item that was playing, so Continue watching can
+  /// resume extension titles and series episodes (which need their
+  /// [EpisodeItem.data] handle) after a restart.
+  final String source;
+  final String streamUrl;
+  final String episodeData;
+
   const WatchEntry({
     required this.id,
     required this.title,
@@ -224,6 +278,9 @@ class WatchEntry {
     this.nextSeason = 0,
     this.nextEpisode = 0,
     this.nextEpisodeTitle = '',
+    this.source = '',
+    this.streamUrl = '',
+    this.episodeData = '',
   });
 
   bool get finished => durationMs > 0 && positionMs >= durationMs * 0.92;
@@ -252,6 +309,9 @@ class WatchEntry {
         subtitle: subtitle,
         channelName: channelName,
         channelId: channelId,
+        source: source,
+        streamUrl: streamUrl,
+        duration: durationMs > 0 ? '${(durationMs / 1000).round()}' : '',
       );
 
   WatchEntry copyWith({int? positionMs, int? durationMs, int? updatedAt}) => WatchEntry(
@@ -272,6 +332,9 @@ class WatchEntry {
         nextSeason: nextSeason,
         nextEpisode: nextEpisode,
         nextEpisodeTitle: nextEpisodeTitle,
+        source: source,
+        streamUrl: streamUrl,
+        episodeData: episodeData,
       );
 
   Map<String, dynamic> toJson() => {
@@ -292,6 +355,9 @@ class WatchEntry {
         'nextSeason': nextSeason,
         'nextEpisode': nextEpisode,
         'nextEpisodeTitle': nextEpisodeTitle,
+        'source': source,
+        'streamUrl': streamUrl,
+        'episodeData': episodeData,
       };
 
   factory WatchEntry.fromJson(Map<String, dynamic> j) => WatchEntry(
@@ -312,6 +378,9 @@ class WatchEntry {
         nextSeason: j['nextSeason'] ?? 0,
         nextEpisode: j['nextEpisode'] ?? 0,
         nextEpisodeTitle: j['nextEpisodeTitle'] ?? '',
+        source: j['source'] ?? '',
+        streamUrl: j['streamUrl'] ?? '',
+        episodeData: j['episodeData'] ?? '',
       );
 }
 
@@ -333,10 +402,6 @@ class AppState extends ChangeNotifier {
   String _pin = '';
   bool adultUnlocked = false;
 
-  bool showAd = false;
-  int adSerial = 0;
-  String adReason = 'launch';
-  DateTime lastAd = DateTime.fromMillisecondsSinceEpoch(0);
   bool ready = false;
   SharedPreferences? _sp;
 
@@ -564,44 +629,6 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void triggerAd(String reason) {
-    adReason = reason;
-    showAd = true;
-    adSerial++;
-    lastAd = DateTime.now();
-    notifyListeners();
-  }
-
-  /// Pre-roll ad before a video plays. Not used for shorts.
-  void triggerVideoAd() {
-    triggerAd('video');
-  }
-
-  /// The pre-roll policy: every video, movie or series episode on the Movies
-  /// and Adult profiles; every second video on the YouTube profile; never for
-  /// shorts or trailers. A video only ever gets one ad per app session, so
-  /// closing and reopening it does not show another.
-  final Set<String> _adSeenThisSession = {};
-
-  void maybeTriggerVideoAd(String mediaType, String key) {
-    if (mediaType == 'short' || mediaType == 'adult_short') return;
-    if (!_adSeenThisSession.add(key)) return;
-    if (mediaType == 'youtube') {
-      final count = (_sp?.getInt('yt_ad_counter') ?? 0) + 1;
-      _sp?.setInt('yt_ad_counter', count);
-      if (count % 2 != 0) return;
-    }
-    triggerVideoAd();
-  }
-
-  // Kept as no-op for older call sites; interval/profile ads removed.
-  void maybeIntervalAd() {}
-
-  void closeAd() {
-    showAd = false;
-    notifyListeners();
-  }
-
   List<ProfileType> get visibleProfiles => ProfileType.values.where((p) => hidden[p] != true).toList();
 
   void cycleProfile(int direction) {
@@ -680,6 +707,9 @@ class AppState extends ChangeNotifier {
       nextSeason: next?.season ?? 0,
       nextEpisode: next?.episode ?? 0,
       nextEpisodeTitle: next?.title ?? '',
+      source: item.source,
+      streamUrl: item.streamUrl,
+      episodeData: episode?.data ?? '',
     );
     final map = _progressFor(p);
     final previous = map[item.id];

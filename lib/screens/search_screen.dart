@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
@@ -39,11 +40,14 @@ class _SearchScreenState extends State<SearchScreen> {
     super.dispose();
   }
 
+  int _searchSerial = 0;
+
   Future<void> _search(String q) async {
     final query = q.trim();
     if (query.isEmpty) return;
     FocusScope.of(context).unfocus();
     context.read<AppState>().addRecentSearch(query);
+    final serial = ++_searchSerial;
     setState(() {
       _loading = true;
       _searched = true;
@@ -52,63 +56,85 @@ class _SearchScreenState extends State<SearchScreen> {
     List<MediaItem> media = [];
     List<ShortItem> shorts = [];
     List<MediaItem> channels = [];
-    final registry = ProviderRegistry.instance;
-    await registry.ensureLoaded();
-    final extension = registry.activeProvider(spec.id);
-    if (extension != null) {
-      media = await registry.search(extension, query);
-    }
-    // Empty extension results keep the profile's own search working.
-    if (extension == null || media.isEmpty) {
-      switch (spec.contentSource) {
-      case ContentSource.catalog:
-        media = await CastleService.search(query);
-      case ContentSource.youtube:
-        media = await YoutubeService.search(query, withChannelAvatars: true);
-        channels = YoutubeService.channelsFromVideos(media, query);
-      case ContentSource.adult:
-        final porn = await PornHatService.search(query);
-        final fik = await FikfapService.search(query);
-        media = porn;
-        shorts = fik;
-        if (shorts.isEmpty) shorts = await RedgifsService.search(query);
-        // Build channel-like results from adult shorts authors matching query.
-        final ql = query.toLowerCase();
-        final seenC = <String>{};
-        for (final s in shorts) {
-          final name = s.channelName.trim();
-          final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
-          if (id.isEmpty || !seenC.add(id)) continue;
-          if (name.toLowerCase().contains(ql) || ql.contains(name.toLowerCase().replaceFirst('@', ''))) {
-            channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
-          }
-        }
-        // If no name match, still show top unique creators from results.
-        if (channels.isEmpty) {
-          final seenC2 = <String>{};
-          for (final s in shorts) {
-            final name = s.channelName.trim();
-            final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
-            if (id.isEmpty || !seenC2.add(id)) continue;
-            channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
-            if (channels.length >= 6) break;
-          }
+    String? failure;
+    try {
+      final registry = ProviderRegistry.instance;
+      ExtensionProvider? extension;
+      try {
+        await registry.ensureLoaded();
+        extension = registry.activeProvider(spec.id);
+      } catch (_) {
+        extension = null;
+      }
+      if (extension != null) {
+        media = await registry.search(extension, query);
+      }
+      // Empty extension results keep the profile's own search working.
+      if (extension == null || media.isEmpty) {
+        switch (spec.contentSource) {
+          case ContentSource.catalog:
+            media = await CastleService.search(query);
+          case ContentSource.youtube:
+            media = await YoutubeService.search(query, withChannelAvatars: true);
+            channels = YoutubeService.channelsFromVideos(media, query);
+          case ContentSource.adult:
+            final porn = await PornHatService.search(query);
+            final fik = await FikfapService.search(query);
+            media = porn;
+            shorts = fik;
+            if (shorts.isEmpty) shorts = await RedgifsService.search(query);
+            // Build channel-like results from adult shorts authors matching query.
+            final ql = query.toLowerCase();
+            final seenC = <String>{};
+            for (final s in shorts) {
+              final name = s.channelName.trim();
+              final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
+              if (id.isEmpty || !seenC.add(id)) continue;
+              if (name.toLowerCase().contains(ql) || ql.contains(name.toLowerCase().replaceFirst('@', ''))) {
+                channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
+              }
+            }
+            // If no name match, still show top unique creators from results.
+            if (channels.isEmpty) {
+              final seenC2 = <String>{};
+              for (final s in shorts) {
+                final name = s.channelName.trim();
+                final id = s.channelId.trim().isEmpty ? name : s.channelId.trim();
+                if (id.isEmpty || !seenC2.add(id)) continue;
+                channels.add(MediaItem(id: id, title: name, poster: s.channelAvatar, backdrop: s.channelAvatar, type: 'channel', subtitle: 'Adult creator', channelName: name, channelId: id, channelAvatar: s.channelAvatar));
+                if (channels.length >= 6) break;
+              }
+            }
         }
       }
+    } catch (e) {
+      failure = '$e';
+      debugPrint('[search] "$query" failed: $e');
     }
-    if (!mounted) return;
+    // A newer search superseded this one: drop the stale response.
+    if (!mounted || serial != _searchSerial) return;
     final seenM = <String>{};
     final seenS = <String>{};
     setState(() {
-      _channels = channels;
-      _media = media.where((m) => seenM.add(m.id)).toList();
-      _shorts = shorts.where((s) => seenS.add(s.id)).toList();
+      if (failure == null) {
+        _channels = channels;
+        _media = media.where((m) => seenM.add(m.id)).toList();
+        _shorts = shorts.where((s) => seenS.add(s.id)).toList();
+      }
       _loading = false;
     });
+    if (failure != null) {
+      ScaffoldMessenger.maybeOf(context)
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('Search failed. Check your connection and try again.')));
+    }
   }
 
   void _open(MediaItem m) {
-    if (m.isMovieLike) {
+    // Extension results always go through the detail page: it loads the
+    // provider's own detail/episode payload regardless of the item's type tag,
+    // and it must be checked before the built-in adult route.
+    if (m.isMovieLike || m.source.startsWith('ext:')) {
       Navigator.push(context, MaterialPageRoute(builder: (_) => DetailScreen(item: m)));
     } else if (m.type == 'adult') {
       _playAdult(m);
@@ -123,12 +149,12 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _playAdult(MediaItem m) async {
-    showDialog(context: context, barrierDismissible: false, builder: (_) => const Center(child: CircularProgressIndicator()));
-    final streams = await PornHatService.streams(m.id);
-    if (mounted) Navigator.pop(context);
-    if (streams.isEmpty || !mounted) return;
-    await context.read<PlayerSession>().open(m, streams.first.url, headers: streams.first.headers, qualities: streams);
-    if (mounted) Navigator.push(context, MaterialPageRoute(builder: (_) => const PlayerScreen()));
+    final nav = Navigator.of(context);
+    unawaited(context.read<PlayerSession>().start(
+          m,
+          loader: () => PornHatService.streams(m.id),
+        ));
+    nav.push(MaterialPageRoute(builder: (_) => const PlayerScreen()));
   }
 
   void _openChannel(MediaItem m) {
@@ -187,10 +213,22 @@ class _SearchScreenState extends State<SearchScreen> {
                   icon: const Icon(Icons.history),
                   onPressed: () => setState(() {
                     _searched = false;
+                    _loading = false;
+                    _searchSerial++;
                     _controller.clear();
                   }),
                 ),
-              IconButton(icon: const Icon(Icons.arrow_forward_rounded), onPressed: () => _search(_controller.text)),
+              if (_loading)
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 14),
+                  child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                )
+              else
+                IconButton(
+                  tooltip: 'Search',
+                  icon: const Icon(Icons.arrow_forward_rounded),
+                  onPressed: () => _search(_controller.text),
+                ),
             ]),
           ),
         ),
