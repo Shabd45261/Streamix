@@ -27,7 +27,7 @@ and release/update polish.
 | --- | --- | --- | --- |
 | Android (phone / tablet / TV) | `Streamix-flutter-latest.apk` (`Streamix-androidtv-latest.apk` is the same file) | 84.4 MB | `3D6527DEF1F584B6D41E958ACDA8008A7286087E8779CD4BD6F166FD418EC289` |
 | Windows PC (portable) | `Streamix-windows-latest.zip` | 85.4 MB | `7D1EA47CD64E92FB70F4740EE063220D084744F0599264A5C61CBD3E566A6E08` |
-| Windows PC (installer) | `StreamixSetup.exe` | not built (NSIS/makensis not installed on this machine) | n/a |
+| Windows PC (installer) | `StreamixSetup.exe` | 73.3 MB | `43B256908E0D6669262C815BEE85A0F819543F09BBF8BBFCD392E895145EC502` |
 
 ## Upgrade Notes
 
