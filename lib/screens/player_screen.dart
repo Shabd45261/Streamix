@@ -10,6 +10,7 @@ import '../models.dart';
 import '../desktop/desktop_window.dart';
 import '../player/seek_bar.dart';
 import '../player_session.dart';
+import '../services/playback_resolver.dart';
 import '../services/castle.dart';
 import '../services/youtube.dart';
 import '../services/system_channel.dart';
@@ -68,6 +69,8 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// Root focus for the player. It sits *inside* [CallbackShortcuts] so key
   /// events bubble up to the shortcut bindings; refocus it after dialogs.
   final FocusNode _playerFocus = FocusNode(debugLabel: 'player');
+  late final Map<ShortcutActivator, VoidCallback> _shortcutBindings;
+  bool _hovering = false;
   bool _completionLatched = false;
   bool _showBuffering = false;
   Timer? _bufferingTimer;
@@ -88,6 +91,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     SystemChannel.keepScreenOn(true);
     if (Platform.isAndroid) SystemChannel.setPipEnabled(true);
+    _shortcutBindings = _bindings();
     WidgetsBinding.instance.addObserver(this);
     SystemChannel.pipMode.addListener(_onPipMode);
     _scheduleHide();
@@ -102,6 +106,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_handleGlobalKey);
     _hideTimer?.cancel();
+    if (!_mobilePlatform && DesktopWindow.fullScreen.value) {
+      DesktopWindow.toggleFullScreen();
+    }
     _sleepTimer?.cancel();
     _nextTimer?.cancel();
     _bufferingTimer?.cancel();
@@ -433,9 +440,12 @@ class _PlayerScreenState extends State<PlayerScreen>
       const SingleActivator(LogicalKeyboardKey.keyP): _pip,
       const SingleActivator(LogicalKeyboardKey.escape): _handleEscape,
       const SingleActivator(LogicalKeyboardKey.comma): () =>
-          session.setSpeed((session.speed - .25).clamp(.5, 2.0)),
+          session.setSpeed((session.speed - .25).clamp(.25, 3.0)),
       const SingleActivator(LogicalKeyboardKey.period): () =>
-          session.setSpeed((session.speed + .25).clamp(.5, 2.0)),
+          session.setSpeed((session.speed + .25).clamp(.25, 3.0)),
+      const SingleActivator(LogicalKeyboardKey.keyV): _cycleSubtitle,
+      const SingleActivator(LogicalKeyboardKey.enter, alt: true): _toggleFullScreen,
+      const SingleActivator(LogicalKeyboardKey.numpadEnter, alt: true): _toggleFullScreen,
       const SingleActivator(LogicalKeyboardKey.home): () =>
           session.seekTo(Duration.zero),
       const SingleActivator(LogicalKeyboardKey.f11):
@@ -460,6 +470,17 @@ class _PlayerScreenState extends State<PlayerScreen>
       });
     }
     return map;
+  }
+
+  Future<void> _cycleSubtitle() async {
+    if (!session.hasVideo) return;
+    await session.cycleSubtitle();
+    if (!mounted) return;
+    _bubbleFor(
+      session.subtitleLang.isEmpty ? 'Subtitles off' : 'Subtitles: ${session.subtitleLang}',
+      Icons.subtitles_rounded,
+    );
+    _scheduleHide();
   }
 
   void _nudgeSeek(int seconds) {
@@ -523,6 +544,8 @@ class _PlayerScreenState extends State<PlayerScreen>
               Text('S  -  player menu (quality, audio, subtitles, speed)'),
               Text('P  -  picture in picture (Android)'),
               Text(', / .  -  speed down / up'),
+              Text('V  -  cycle subtitles (off / next track)'),
+              Text('Alt+Enter  -  full screen'),
               Text('Home / End  -  start / end'),
               Text('F11  -  full screen'),
               Text('Esc  -  exit full screen / close player'),
@@ -550,8 +573,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (!_controls) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
       if (!mounted) return;
-      // Never pull the controls away mid-drag.
-      if (_scrubTarget != null || _gestureValue != null) {
+      // Never pull the controls away mid-drag or while a mouse pointer rests
+      // on the video; once the pointer leaves the countdown restarts.
+      if (_scrubTarget != null || _gestureValue != null || _hovering) {
         _scheduleHide();
         return;
       }
@@ -563,10 +587,16 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// restarts the auto-hide countdown. The listener sits above the whole
   /// player, so hovering the controls themselves keeps them alive too.
   void _onHover(PointerHoverEvent event) {
-    if (event.kind != PointerDeviceKind.mouse || _locked) return;
+    if (event.kind == PointerDeviceKind.touch || _locked) return;
+    _hovering = true;
     if (!_controls) {
       setState(() => _controls = true);
     }
+    _scheduleHide();
+  }
+
+  void _onHoverExit() {
+    _hovering = false;
     _scheduleHide();
   }
 
@@ -784,24 +814,47 @@ class _PlayerScreenState extends State<PlayerScreen>
     _nextTimer?.cancel();
     _nextTimer = null;
     _completionLatched = false;
+    _hovering = false;
+    final episodes = series.episodes;
     await session.start(
       series,
       episode: episode,
-      loader: () => CastleService.streams(series, episode: episode),
+      loader: () => resolveStreams(series, episode: episode),
     );
+    // Keep the screen's episode pointer in step with what the session actually
+    // started (the session owns the current episode, including autoplay).
+    if (mounted) {
+      final cur = session.currentEpisode;
+      if (cur != null && episodes.any((e) => e.id == cur.id)) setState(() {});
+    }
+  }
+
+  /// The episode that follows the one currently playing, if any.
+  EpisodeItem? get _nextEpisodeItem {
+    final series = _activeSeries;
+    if (series == null) return null;
+    final eps = series.episodes;
+    final current = _activeEpisode;
+    final idx = eps.indexWhere(
+      (e) => e.season == current?.season && e.episode == current?.episode,
+    );
+    if (idx < 0 || idx + 1 >= eps.length) return null;
+    return eps[idx + 1];
+  }
+
+  void _playNextEpisode() {
+    final series = _activeSeries;
+    final next = _nextEpisodeItem;
+    if (series == null || next == null) return;
+    _playEpisode(series, next);
   }
 
   Future<void> _maybeAutoplayNext() async {
     if (_nextTimer != null) return;
     final series = _activeSeries;
     if (series == null) return;
-    final eps = series.episodes;
-    final current = _activeEpisode;
-    final idx = eps.indexWhere(
-      (e) => e.season == current?.season && e.episode == current?.episode,
-    );
-    if (idx < 0 || idx + 1 >= eps.length) return;
-    final next = eps[idx + 1];
+    final next = _nextEpisodeItem;
+    if (next == null) return;
     _nextCountdown = 5;
     setState(() {});
     _nextTimer = Timer.periodic(const Duration(seconds: 1), (t) {
@@ -998,16 +1051,17 @@ class _PlayerScreenState extends State<PlayerScreen>
       // travel up from the primary focus, so a Focus wrapping the shortcuts
       // would swallow every binding before Shortcuts ever saw it.
       child: CallbackShortcuts(
-        bindings: _bindings(),
+        bindings: _shortcutBindings,
         child: Focus(
           focusNode: _playerFocus,
           autofocus: true,
           onKeyEvent: _onKeyEvent,
           child: Scaffold(
             backgroundColor: Colors.black,
-            body: Listener(
-              behavior: HitTestBehavior.translucent,
-              onPointerHover: _onHover,
+            body: MouseRegion(
+              cursor: _controls && !_locked ? SystemMouseCursors.basic : SystemMouseCursors.none,
+              onHover: _onHover,
+              onExit: (_) => _onHoverExit(),
               child: Stack(
               fit: StackFit.expand,
               children: [
@@ -1411,6 +1465,9 @@ class _PlayerScreenState extends State<PlayerScreen>
                                   onPressed: _cast,
                                 ),
                               IconButton(
+                                tooltip: session.speed != 1
+                                    ? 'Speed ${session.speed}x · Player menu'
+                                    : 'Player menu',
                                 icon: Icon(
                                   session.speed != 1
                                       ? Icons.speed_rounded
@@ -1614,7 +1671,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                                         size: 16,
                                       ),
                                       label: Text(
-                                        'Audio · ${audioTrackLabel(session.audioTracks.firstWhere((t) => t.id == session.audioTrackId, orElse: () => session.audioTracks.first))}',
+                                        'Audio · ${audioTrackLabel(session.audioTracks[session.selectedAudioIndex < 0 ? 0 : session.selectedAudioIndex])}',
                                         style: const TextStyle(fontSize: 11.5),
                                         overflow: TextOverflow.ellipsis,
                                       ),
@@ -1629,6 +1686,46 @@ class _PlayerScreenState extends State<PlayerScreen>
                                       label: const Text(
                                         'Episodes',
                                         style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                  if (_nextEpisodeItem != null)
+                                    TextButton.icon(
+                                      onPressed: _playNextEpisode,
+                                      icon: const Icon(
+                                        Icons.skip_next_rounded,
+                                        size: 16,
+                                      ),
+                                      label: const Text(
+                                        'Next',
+                                        style: TextStyle(fontSize: 11.5),
+                                      ),
+                                    ),
+                                  if (session.subtitleOptions.isNotEmpty || session.cues.isNotEmpty || session.subtitleLoading)
+                                    TextButton.icon(
+                                      onPressed: _cycleSubtitle,
+                                      icon: Icon(
+                                        session.subtitleLang.isEmpty
+                                            ? Icons.closed_caption_off_rounded
+                                            : Icons.closed_caption_rounded,
+                                        size: 16,
+                                      ),
+                                      label: Text(
+                                        session.subtitleLang.isEmpty
+                                            ? 'CC'
+                                            : 'CC · ${session.subtitleBadge}',
+                                        style: const TextStyle(fontSize: 11.5),
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                  if (session.speed != 1.0)
+                                    TextButton(
+                                      onPressed: _openSheet,
+                                      child: Text(
+                                        '${session.speed}x',
+                                        style: const TextStyle(
+                                          fontSize: 11.5,
+                                          fontWeight: FontWeight.w700,
+                                        ),
                                       ),
                                     ),
                                   if (session.item?.type == 'youtube') ...[
@@ -2072,35 +2169,61 @@ class _PlayerSheetState extends State<_PlayerSheet> {
   Future<void> _loadSubs() async {
     final key = _mediaKey();
     _subsKey = key;
-    final item = widget.session.item;
-    if (item == null || !item.isMovieLike) {
+    final s = widget.session;
+    final item = s.item;
+    final provider = s.providerSubtitles;
+    if (item == null) {
       _subtitles = const [];
       _subsLoading = false;
       _subsFailed = false;
       if (mounted) setState(() {});
       return;
     }
-    _subsLoading = true;
+    if (!item.isMovieLike) {
+      // YouTube / adult titles only have the tracks the provider returned
+      // (for example translated captions from an extension).
+      _subtitles = provider;
+      s.extraSubtitles = const [];
+      _subsLoading = false;
+      _subsFailed = false;
+      if (mounted) setState(() {});
+      return;
+    }
+    // Provider tracks are shown immediately; Castle's list is merged in when
+    // it arrives so the sheet never waits on the network when it has options.
+    _subsLoading = provider.isEmpty;
     _subsFailed = false;
+    _subtitles = provider;
     if (mounted) setState(() {});
+    List<SubtitleOption> extra = const [];
     try {
-      final list = await CastleService.subtitles(
+      extra = await CastleService.subtitles(
         item,
-        episode: widget.session.currentEpisode,
+        episode: s.currentEpisode,
       ).timeout(const Duration(seconds: 15));
-      if (!mounted || key != _mediaKey()) return;
-      setState(() {
-        _subtitles = list;
-        _subsLoading = false;
-        _subsFailed = false;
-      });
     } catch (_) {
       if (!mounted || key != _mediaKey()) return;
-      setState(() {
-        _subsLoading = false;
-        _subsFailed = true;
-      });
+      if (provider.isEmpty) {
+        setState(() {
+          _subsLoading = false;
+          _subsFailed = true;
+        });
+      }
+      return;
     }
+    if (!mounted || key != _mediaKey()) return;
+    s.extraSubtitles = extra;
+    final merged = <SubtitleOption>[...provider];
+    for (final e in extra) {
+      if (e.lang.isNotEmpty && merged.any((m) => m.lang == e.lang)) continue;
+      if (merged.any((m) => m.url == e.url)) continue;
+      merged.add(e);
+    }
+    setState(() {
+      _subtitles = merged;
+      _subsLoading = false;
+      _subsFailed = false;
+    });
   }
 
   @override
@@ -2116,7 +2239,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
           Wrap(
             spacing: 8,
             children: [
-              for (final v in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0])
+              for (final v in [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0])
                 ChoiceChip(
                   label: Text('${v}x'),
                   selected: s.speed == v,
@@ -2174,14 +2297,30 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                 },
               ),
           ],
-          if (s.audioTracks.isNotEmpty) ...[
+          if (s.audioTracks.isNotEmpty || (s.audioAvailability == AudioTrackAvailability.unsupported && !Platform.isAndroid)) ...[
             _title('Audio'),
+            if (s.audioAvailability == AudioTrackAvailability.unsupported && s.audioTracks.isEmpty)
+              const Padding(
+                padding: EdgeInsets.only(bottom: 6),
+                child: Text(
+                  'This player engine cannot list or switch audio tracks (a Windows/Linux player limit). Try another source if it has the audio you need.',
+                  style: TextStyle(color: AppColors.muted, fontSize: 12),
+                ),
+              ),
+            if (s.audioTracks.length == 1)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                  'Only one audio track is available (${audioTrackLabel(s.audioTracks.first)}).',
+                  style: const TextStyle(color: AppColors.muted, fontSize: 12),
+                ),
+              ),
             for (final a in s.audioTracks)
               ListTile(
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 leading: Icon(
-                  s.audioTrackId == a.id
+                  s.selectedAudioIndex >= 0 && s.audioTracks[s.selectedAudioIndex].id == a.id
                       ? Icons.radio_button_checked
                       : Icons.radio_button_off,
                   size: 18,
@@ -2191,10 +2330,27 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
+                subtitle: (a.channelCount != null || (a.codec ?? '').isNotEmpty)
+                    ? Text(
+                        [
+                          if ((a.codec ?? '').isNotEmpty) a.codec!.toUpperCase(),
+                          if (a.channelCount != null) '${a.channelCount} channels',
+                        ].join(' · '),
+                        style: const TextStyle(fontSize: 11),
+                      )
+                    : null,
                 onTap: () async {
                   await s.selectAudioTrack(a.id);
                   if (mounted) setState(() {});
                 },
+              ),
+            if (s.audioError != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                  s.audioError!,
+                  style: const TextStyle(color: Colors.redAccent, fontSize: 11.5),
+                ),
               ),
           ],
           _title('Subtitles'),

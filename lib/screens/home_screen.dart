@@ -17,6 +17,7 @@ import '../services/redgifs.dart';
 import '../services/youtube.dart';
 import '../services/youtube_account.dart';
 import '../services/youtube_auth.dart';
+import '../design/color.dart';
 import '../design/tokens.dart';
 import '../profiles/profile_scope.dart';
 import '../widgets/common.dart' show EmptyState, HeroCarousel, SectionTitle, SkeletonHome;
@@ -33,7 +34,11 @@ import '../watch/watch_page.dart';
 
 class HomeScreen extends StatefulWidget {
   final VoidCallback onOpenShorts;
-  const HomeScreen({super.key, required this.onOpenShorts});
+
+  /// True while the shell's mini player is docked, so the floating provider
+  /// pill is lifted above it instead of stacking underneath.
+  final bool liftProviderButton;
+  const HomeScreen({super.key, required this.onOpenShorts, this.liftProviderButton = false});
   @override
   State<HomeScreen> createState() => _HomeScreenState();
 }
@@ -45,6 +50,7 @@ class _HomeScreenState extends State<HomeScreen> {
   List<_RowData> rows = [];
   List<ShortItem> shorts = [];
   String? error;
+  String? _notice;
   int _loadGeneration = 0;
   bool _warnedAboutExpired = false;
   bool _lastSignedIn = false;
@@ -102,6 +108,7 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       loading = true;
       error = null;
+      _notice = null;
     });
     final app = context.read<AppState>();
     final spec = ProfileScope.specOf(context);
@@ -114,6 +121,14 @@ class _HomeScreenState extends State<HomeScreen> {
       var usedExtension = false;
       if (extension != null) {
         final home = await registry.getHome(extension, 1);
+        if (home.isEmpty) {
+          final detail = registry.lastError;
+          final builtIn = ProviderRegistry.defaultName(spec.id);
+          final notice = detail != null && detail.isNotEmpty
+              ? '${extension.apiName} could not load its home feed: $detail Showing $builtIn instead.'
+              : 'Nothing came back from ${extension.apiName}. Showing $builtIn instead.';
+          if (mounted && generation == _loadGeneration) setState(() => _notice = notice);
+        }
         if (home.isNotEmpty) {
           usedExtension = true;
           final seen = <String>{};
@@ -472,9 +487,30 @@ class _HomeScreenState extends State<HomeScreen> {
                 else if (error != null)
                   EmptyState(message: 'Could not load content.\n$error', onRetry: _load)
                 else ...[
+                  if (_notice != null)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Padding(
+                            padding: EdgeInsets.only(top: 2),
+                            child: Icon(Icons.info_outline_rounded, size: 15, color: AppColors.muted),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _notice!,
+                              style: const TextStyle(color: AppColors.muted, fontSize: 12, height: 1.35),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   if (hero.isNotEmpty) HeroCarousel(items: hero, style: spec.heroStyle, onTap: _openMedia, onPlay: _openMedia),
                   ..._lanes(spec),
-                  if (hero.isEmpty && rows.isEmpty) EmptyState(message: 'Nothing loaded. Pull to refresh.', onRetry: _load),
+                  if (hero.isEmpty && rows.isEmpty)
+                    EmptyState(message: _notice ?? 'Nothing loaded yet.', icon: Icons.inbox_outlined, onRetry: _load),
                 ],
               ],
             ),
@@ -483,7 +519,9 @@ class _HomeScreenState extends State<HomeScreen> {
         // Active content provider, above the floating dock.
         Positioned(
           right: 16,
-          bottom: 96 + MediaQuery.viewPaddingOf(context).bottom,
+          // Lift the pill above the mini player when one is docked, so the
+          // two never stack on top of each other.
+          bottom: 96 + (widget.liftProviderButton ? 76 : 0) + MediaQuery.viewPaddingOf(context).bottom,
           child: _providerButton(spec),
         ),
       ],

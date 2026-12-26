@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../app_version.dart';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -226,6 +227,7 @@ class ExtensionManager extends ChangeNotifier {
   List<ExtensionPlugin> _available = const [];
   bool _loading = false;
   String? _error;
+  String? _notice;
   bool _loaded = false;
 
   List<ExtensionRepo> get repos => List.unmodifiable(_repos);
@@ -233,6 +235,10 @@ class ExtensionManager extends ChangeNotifier {
   List<InstalledExtension> get installed => _installed.values.toList();
   bool get loading => _loading;
   String? get error => _error;
+
+  /// Non-fatal warning from the last install (for example a plugin marked
+  /// slow/beta or a file size that differs from the repository listing).
+  String? get notice => _notice;
 
   Future<void> load() async {
     await loadCached();
@@ -331,6 +337,8 @@ class ExtensionManager extends ChangeNotifier {
   }
 
   Future<void> removeRepo(String url) async {
+    _error = null;
+    _notice = null;
     _repos.removeWhere((r) => r.url == url);
     await _saveRepos();
     // CloudStream deletes a repository's plugins together with the
@@ -455,8 +463,25 @@ class ExtensionManager extends ChangeNotifier {
     return count;
   }
 
+  /// Verifies a downloaded package against the repository's `fileHash`.
+  /// CloudStream repositories publish MD5 (32 hex) or SHA-256 (64 hex); any
+  /// other format is ignored rather than rejecting a good download.
+  @visibleForTesting
+  static bool verifyFileHash(String hash, List<int> bytes) {
+    final expected = hash.trim().toLowerCase();
+    if (expected.isEmpty) return true;
+    if (expected.length == 32) {
+      return md5.convert(bytes).toString() == expected;
+    }
+    if (expected.length == 64) {
+      return sha256.convert(bytes).toString() == expected;
+    }
+    return true;
+  }
+
   Future<bool> install(ExtensionPlugin p) async {
     _error = null;
+    _notice = null;
     try {
       final res = await http
           .get(Uri.parse(p.url), headers: const {'User-Agent': _ua})
@@ -473,6 +498,23 @@ class ExtensionManager extends ChangeNotifier {
         notifyListeners();
         return false;
       }
+      if (!verifyFileHash(p.fileHash, bytes)) {
+        _error = '${p.name} failed the integrity check (file hash mismatch). Try again later.';
+        notifyListeners();
+        return false;
+      }
+      final notices = <String>[];
+      if (p.status == 0) {
+        notices.add('${p.name} is marked as down by its repository.');
+      } else if (p.status == 2) {
+        notices.add('${p.name} is marked as slow by its repository.');
+      } else if (p.status == 3) {
+        notices.add('${p.name} is a beta extension.');
+      }
+      if (p.fileSize > 0 && p.fileSize != bytes.length) {
+        notices.add('${p.name} size differs from the repository listing.');
+      }
+      _notice = notices.isEmpty ? null : notices.join(' ');
       final dir = await _extensionsDir();
       final file = File('${dir.path}${Platform.pathSeparator}${p.internalName}-${p.version}.cs3');
       await file.writeAsBytes(bytes);
@@ -505,6 +547,8 @@ class ExtensionManager extends ChangeNotifier {
   }
 
   Future<void> uninstall(String internalName) async {
+    _error = null;
+    _notice = null;
     final ext = _installed.remove(internalName);
     if (ext != null) {
       try {
@@ -516,11 +560,50 @@ class ExtensionManager extends ChangeNotifier {
   }
 
   Future<void> setEnabled(String internalName, bool enabled) async {
+    _error = null;
     final ext = _installed[internalName];
     if (ext == null) return;
     _installed[internalName] = ext.copyWith(enabled: enabled);
     await _saveInstalled();
     notifyListeners();
+  }
+
+  Future<Directory> _loadedCacheDir() async {
+    final base = await getApplicationSupportDirectory();
+    return Directory('${base.path}${Platform.pathSeparator}exthost${Platform.pathSeparator}loaded');
+  }
+
+  /// Size of the temporary unpacked-jar cache the desktop extension runtime
+  /// keeps between launches (installed `.cs3` packages are not counted).
+  Future<int> runtimeCacheBytes() async {
+    try {
+      final dir = await _loadedCacheDir();
+      if (!await dir.exists()) return 0;
+      var total = 0;
+      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        if (entity is File) total += await entity.length();
+      }
+      return total;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Deletes the unpacked-jar cache; installed extensions are kept and are
+  /// re-unpacked the next time the runtime loads them.
+  Future<int> clearRuntimeCache() async {
+    try {
+      final dir = await _loadedCacheDir();
+      if (!await dir.exists()) return 0;
+      var freed = 0;
+      await for (final entity in dir.list(recursive: true, followLinks: false)) {
+        if (entity is File) freed += await entity.length();
+      }
+      await dir.delete(recursive: true);
+      return freed;
+    } catch (_) {
+      return 0;
+    }
   }
 
   Future<Directory> _extensionsDir() async {

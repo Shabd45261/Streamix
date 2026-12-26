@@ -50,6 +50,13 @@ class ExtensionHomeRow {
   const ExtensionHomeRow(this.name, this.items);
 }
 
+/// One page of extension search results.
+class ExtensionSearchPage {
+  final List<MediaItem> items;
+  final bool hasNext;
+  const ExtensionSearchPage({required this.items, this.hasNext = false});
+}
+
 /// A selectable content source: the profile's built-in scrapers or one
 /// CloudStream extension provider.
 class ProviderOption {
@@ -110,8 +117,48 @@ class ProviderRegistry extends ChangeNotifier {
       (defaultTargetPlatform == TargetPlatform.android ||
           (defaultTargetPlatform == TargetPlatform.windows && Platform.isWindows));
 
-  /// True when this build can execute extensions (Android and Windows PC).
+  /// True when this build can execute CloudStream extensions (Android and
+  /// Windows PC).
+  bool get extensionsSupported => supported;
+
+  /// Backwards-compatible alias for older call sites.
   bool get isAndroidRuntime => supported;
+
+  String? _runtimeError;
+
+  /// Error from the runtime itself (for example `listProviders` failing).
+  String? get runtimeError => _runtimeError;
+
+  String? _lastError;
+
+  /// Why the most recent extension data call (search/home/load/links) failed
+  /// or came back empty, so screens can show the real reason instead of a
+  /// generic message. Cleared as soon as a call succeeds.
+  String? get lastError => _lastError;
+
+  /// Turns a bridge exception into a short human-readable sentence.
+  static String describeError(Object e) {
+    if (e is MissingPluginException) return 'The extension runtime is not available on this device.';
+    if (e is PlatformException) {
+      final msg = (e.message ?? '').trim();
+      return msg.isNotEmpty ? msg : e.code;
+    }
+    final raw = e
+        .toString()
+        .replaceFirst(RegExp(r'^(Bad state|Exception|StateError):\s*'), '')
+        .trim();
+    if (raw.isEmpty) return 'Unknown extension error.';
+    return raw.length > 220 ? '${raw.substring(0, 220)}…' : raw;
+  }
+
+  /// True when the extension at [path] is loaded in the runtime.
+  bool isPathLoaded(String path) => _loadedPaths.containsKey(path);
+
+  /// True while the extension at [path] is being loaded.
+  bool isPathLoading(String path) => _loadingPaths.contains(path);
+
+  /// Load error for the extension at [path], or null when healthy or not tried.
+  String? errorForPath(String path) => _pluginErrors[path];
 
   /// True while installed extensions are being loaded into the runtime.
   bool get isLoading => _loading != null;
@@ -138,6 +185,7 @@ class ProviderRegistry extends ChangeNotifier {
     _loadedPaths.clear();
     _extensions.clear();
     _pluginErrors.clear();
+    _runtimeError = null;
     _installedSignature = '';
     _loading = null;
     notifyListeners();
@@ -282,11 +330,47 @@ class ProviderRegistry extends ChangeNotifier {
     await ensureLoaded();
   }
 
+  /// Stops the desktop host JVM (if any) when the app exits.
+  Future<void> shutdown() async {
+    final bridge = _desktop;
+    _desktop = null;
+    _hostExitHooked = false;
+    _loadedPaths.clear();
+    _extensions.clear();
+    _pluginErrors.clear();
+    _runtimeError = null;
+    _installedSignature = '';
+    if (bridge != null) {
+      try {
+        await bridge.dispose();
+      } catch (e) {
+        debugPrint('[providers] host shutdown failed: $e');
+      }
+    }
+  }
+
+  /// Human-readable runtime state for the diagnostics export.
+  String diagnostics() {
+    final bridge = _desktop;
+    final errors = _pluginErrors.entries.map((e) => '  ${e.key}: ${e.value}').join('\n');
+    return 'extensions supported: $supported\n'
+        'loaded: ${_loadedPaths.values.join(', ')}\n'
+        'runtime error: ${_runtimeError ?? '(none)'}\n'
+        'plugin errors:\n${errors.isEmpty ? '  (none)' : errors}\n'
+        '${bridge?.diagnostics ?? 'desktop host: not started on this platform'}';
+  }
+
   Future<void> _syncInstalled(List<InstalledExtension> enabled) async {
     final wanted = {for (final e in enabled) e.path: e};
     for (final path in _loadedPaths.keys.where((p) => !wanted.containsKey(p)).toList()) {
       await _unloadPath(path);
     }
+    for (final entry in wanted.entries) {
+      if (_loadedPaths.containsKey(entry.key)) continue;
+      await _loadPath(entry.key);
+    }
+    // A failed load is retried once even when other extensions loaded, so a
+    // transient runtime hiccup does not leave a provider dead until restart.
     for (final entry in wanted.entries) {
       if (_loadedPaths.containsKey(entry.key)) continue;
       await _loadPath(entry.key);
@@ -335,6 +419,7 @@ class ProviderRegistry extends ChangeNotifier {
   Future<void> _refreshProviders() async {
     if (_loadedPaths.isEmpty) {
       _extensions.clear();
+      _runtimeError = null;
       notifyListeners();
       return;
     }
@@ -346,8 +431,12 @@ class ProviderRegistry extends ChangeNotifier {
             .whereType<Map>()
             .map((e) => ExtensionProvider.fromJson(Map<String, dynamic>.from(e)))
             .where((p) => p.apiName.isNotEmpty));
+      _runtimeError = null;
       debugPrint('[providers] available: ${_extensions.map((e) => e.apiName).join(', ')}');
     } catch (e) {
+      // Never keep showing providers the runtime can no longer enumerate.
+      _extensions.clear();
+      _runtimeError = 'Could not read providers from the extension runtime: $e';
       debugPrint('[providers] listProviders failed: $e');
     }
     // A pending selection becomes active once its provider appears.
@@ -454,6 +543,38 @@ class ProviderRegistry extends ChangeNotifier {
   // ------------------------------------------------------------- data calls
 
   Future<List<ExtensionHomeRow>> getHome(ExtensionProvider provider, int page) async {
+    return (await getHomePage(provider, page)).rows;
+  }
+
+  Future<List<MediaItem>> search(ExtensionProvider provider, String query) async {
+    return (await searchPage(provider, query)).items;
+  }
+
+  /// One page of extension search results plus whether the provider has more.
+  Future<ExtensionSearchPage> searchPage(ExtensionProvider provider, String query, {int page = 1}) async {
+    _lastError = null;
+    try {
+      final res = await _bridge.invoke<Map>('search', {
+        'apiName': provider.apiName,
+        'query': query,
+        'page': page,
+      });
+      final items = ((res?['items'] as List? ?? const []))
+          .whereType<Map>()
+          .map((e) => mediaFromSearch(Map<String, dynamic>.from(e), provider.apiName))
+          .where((e) => e.id.isNotEmpty)
+          .toList();
+      return ExtensionSearchPage(items: items, hasNext: res?['hasNext'] == true);
+    } catch (e) {
+      _lastError = describeError(e);
+      debugPrint('[providers] search(${provider.apiName}) failed: $e');
+      return const ExtensionSearchPage(items: [], hasNext: false);
+    }
+  }
+
+  /// One page of an extension home page plus whether the provider has more.
+  Future<({List<ExtensionHomeRow> rows, bool hasNext})> getHomePage(ExtensionProvider provider, int page) async {
+    _lastError = null;
     try {
       final res = await _bridge.invoke<Map>('getHome', {'apiName': provider.apiName, 'page': page});
       final rows = <ExtensionHomeRow>[];
@@ -465,37 +586,24 @@ class ProviderRegistry extends ChangeNotifier {
             .toList();
         if (items.isNotEmpty) rows.add(ExtensionHomeRow((row['name'] ?? '').toString(), items));
       }
-      return rows;
+      return (rows: rows, hasNext: res?['hasNext'] == true);
     } catch (e) {
+      _lastError = describeError(e);
       debugPrint('[providers] getHome(${provider.apiName}) failed: $e');
-      return const [];
-    }
-  }
-
-  Future<List<MediaItem>> search(ExtensionProvider provider, String query) async {
-    try {
-      final res = await _bridge.invoke<Map>('search', {
-        'apiName': provider.apiName,
-        'query': query,
-        'page': 1,
-      });
-      return ((res?['items'] as List? ?? const []))
-          .whereType<Map>()
-          .map((e) => mediaFromSearch(Map<String, dynamic>.from(e), provider.apiName))
-          .where((e) => e.id.isNotEmpty)
-          .toList();
-    } catch (e) {
-      debugPrint('[providers] search(${provider.apiName}) failed: $e');
-      return const [];
+      return (rows: const <ExtensionHomeRow>[], hasNext: false);
     }
   }
 
   /// Opens a detail page and returns it as a [MediaItem] carrying the
   /// extension's episodes; null when the extension could not load it.
   Future<MediaItem?> load(ExtensionProvider provider, String url) async {
+    _lastError = null;
     try {
       final res = await _bridge.invoke<Map>('load', {'apiName': provider.apiName, 'url': url});
-      if (res == null || res['name'] == null) return null;
+      if (res == null || res['name'] == null) {
+        _lastError = '${provider.apiName} did not return any details for this title.';
+        return null;
+      }
       final type = _mediaType((res['type'] ?? '').toString());
       final episodes = (res['episodes'] as List? ?? const [])
           .whereType<Map>()
@@ -512,6 +620,9 @@ class ProviderRegistry extends ChangeNotifier {
           .toList();
       final score = (res['score'] ?? '').toString();
       final isSeries = type == 'series';
+      final actors = (res['actors'] as List? ?? const []).whereType<Map>().toList();
+      final cast = actors.map((a) => (a['name'] ?? '').toString()).where((e) => e.isNotEmpty).toList();
+      final castPhotos = actors.map((a) => (a['image'] ?? '').toString()).toList();
       // Movie-like pages carry their single playable payload in a pseudo
       // episode; expose it as streamUrl so the player can call loadLinks.
       final movieData = !isSeries && episodes.isNotEmpty ? episodes.first.id : '';
@@ -527,17 +638,22 @@ class ProviderRegistry extends ChangeNotifier {
         rating: score,
         duration: (res['duration'] ?? '').toString(),
         genres: (res['tags'] as List? ?? const []).map((e) => e.toString()).toList(),
+        cast: cast,
+        castPhotos: castPhotos,
+        trailerId: (res['trailerId'] ?? '').toString(),
         streamUrl: isSeries ? '' : (movieData.isNotEmpty ? movieData : url),
         episodes: isSeries ? episodes : const [],
         source: 'ext:${provider.apiName}',
       );
     } catch (e) {
+      _lastError = describeError(e);
       debugPrint('[providers] load(${provider.apiName}, $url) failed: $e');
       return null;
     }
   }
 
   Future<List<StreamOption>> loadLinks(ExtensionProvider provider, String url, String data) async {
+    _lastError = null;
     try {
       final res = await _bridge.invoke<Map>('loadLinks', {
         'apiName': provider.apiName,
@@ -568,9 +684,32 @@ class ProviderRegistry extends ChangeNotifier {
           headers: headers,
         ));
       }
+      // CloudStream reports subtitles separately from the streams; attach the
+      // provider's subtitle list to every link so the player can offer them.
+      final subtitles = <SubtitleOption>[];
+      final seenSub = <String>{};
+      for (final sub in (res?['subtitles'] as List? ?? const []).whereType<Map>()) {
+        final subUrl = (sub['url'] ?? '').toString();
+        if (!subUrl.startsWith('http') || !seenSub.add(subUrl)) continue;
+        subtitles.add(SubtitleOption(url: subUrl, lang: (sub['lang'] ?? '').toString()));
+      }
+      if (subtitles.isNotEmpty) {
+        for (var i = 0; i < out.length; i++) {
+          final link = out[i];
+          out[i] = StreamOption(
+            url: link.url,
+            label: link.label,
+            quality: link.quality,
+            headers: link.headers,
+            subtitles: subtitles,
+          );
+        }
+      }
       out.sort((a, b) => b.quality.compareTo(a.quality));
+      if (out.isEmpty) _lastError = '${provider.apiName} returned no playable sources for this title.';
       return out;
     } catch (e) {
+      _lastError = describeError(e);
       debugPrint('[providers] loadLinks(${provider.apiName}) failed: $e');
       return const [];
     }

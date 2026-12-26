@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/foundation.dart';
@@ -12,13 +13,19 @@ import 'design/ui_settings.dart';
 import 'desktop/desktop_window.dart';
 import 'player_session.dart';
 import 'profiles/profile_scope.dart';
+import 'services/diagnostics.dart';
 import 'services/provider_registry.dart';
+import 'app_version.dart';
 import 'services/youtube_auth.dart';
 import 'screens/root_shell.dart';
 import 'theme.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Mirror every debugPrint line into the diagnostics ring buffer first so
+  // startup failures (desktop window, media_kit, runtime) are captured too.
+  Diagnostics.instance.install();
+  Diagnostics.instance.log('Streamix $kAppVersionLabel starting on ${Platform.operatingSystem} ${Platform.operatingSystemVersion}');
   // Desktop window policy: hidden native title bar, minimum size and bounds
   // restored from the previous run. No-op on Android.
   await DesktopWindow.init();
@@ -37,6 +44,14 @@ void main() async {
   uiSettings.init();
   final profiles = ProfileController(appState);
   YoutubeAuth.instance.load();
+  // Make sure the desktop extension host JVM is stopped on app exit paths
+  // that do not go through the desktop window-close handler.
+  AppLifecycleListener(
+    onExitRequested: () async {
+      await ProviderRegistry.instance.shutdown();
+      return AppExitResponse.exit;
+    },
+  );
   // Diagnostics for the CloudStream extension runtime: on in debug builds,
   // or in any build started with --dart-define=EXTENSION_DEBUG=true.
   if (const bool.fromEnvironment('EXTENSION_DEBUG', defaultValue: kDebugMode)) {

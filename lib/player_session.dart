@@ -10,6 +10,7 @@ import 'models.dart';
 import 'player/player_controller.dart';
 import 'services/feed_engine.dart';
 import 'services/playback_resolver.dart';
+import 'services/provider_registry.dart';
 import 'utils/chapters.dart';
 
 class SubtitleCue {
@@ -45,12 +46,24 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   List<VideoAudioTrack> audioTracks = [];
   String? audioTrackId;
   String? _audioPreferred;
+  AudioTrackAvailability audioAvailability = AudioTrackAvailability.unknown;
+  String? audioError;
 
   String subtitleLang = '';
   List<SubtitleCue> cues = [];
   SubtitleOption? _subtitleOption;
   bool subtitleLoading = false;
   String? subtitleError;
+
+  /// Subtitle tracks returned by the stream provider with the current title.
+  List<SubtitleOption> providerSubtitles = const [];
+
+  /// Subtitle tracks discovered by the player menu (for example Castle).
+  List<SubtitleOption> extraSubtitles = const [];
+
+  /// Parsed cues per subtitle URL so switching back is instant and failover
+  /// does not refetch.
+  final Map<String, List<SubtitleCue>> _subtitleCache = {};
   Duration captionOffset = Duration.zero;
   double subtitleSize = 14;
   Color subtitleColor = Colors.white;
@@ -191,14 +204,18 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
       subtitleLang = '';
       _subtitleOption = null;
       subtitleError = null;
+      providerSubtitles = const [];
+      extraSubtitles = const [];
     }
     _retryAction = () => start(media, episode: episode, loader: loader, startAt: startAt, recordHistory: recordHistory);
     notifyListeners();
 
     List<StreamOption> options;
+    Object? lookupError;
     try {
       options = await loader().timeout(const Duration(seconds: 75));
     } catch (e) {
+      lookupError = e;
       debugPrint('[player] stream lookup failed: $e');
       options = const [];
     }
@@ -207,7 +224,13 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
       loading = false;
       allSourcesFailed = true;
       phaseLabel = '';
-      error = 'No working source was found for this title.';
+      final extension = media.source.startsWith('ext:');
+      final detail = lookupError != null
+          ? _friendlyError(lookupError)
+          : (extension ? ProviderRegistry.instance.lastError : null);
+      error = detail != null && detail.isNotEmpty
+          ? 'No working source was found for this title.\n$detail'
+          : 'No working source was found for this title.';
       notifyListeners();
       return;
     }
@@ -296,12 +319,15 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     resumePrompt = false;
     resumePosition = Duration.zero;
     phaseLabel = 'Connecting to source…';
-    if (previousItemId != media.id || previousEpisodeKey != nextEpisodeKey) {
+    final changedMedia = previousItemId != media.id || previousEpisodeKey != nextEpisodeKey;
+    if (changedMedia) {
       cues = [];
       subtitleLang = '';
       _subtitleOption = null;
       subtitleError = null;
+      extraSubtitles = const [];
     }
+    providerSubtitles = _dedupeSubtitles([for (final s in streams) ...s.subtitles]);
     notifyListeners();
 
     final tried = <int>{};
@@ -348,12 +374,18 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
         await candidate.play();
         await loadAudioTracks();
         final savedAudio = _sp?.getString('audio_$memoryId');
-        if (savedAudio != null && audioTracks.isNotEmpty && savedAudio != audioTrackId) {
+        if (savedAudio != null && audioTracks.isNotEmpty && savedAudio != audioKeyForId(audioTrackId) && savedAudio != audioTrackId) {
           final match = audioTracks.where((t) => t.id == savedAudio || audioKey(t) == savedAudio);
           if (match.isNotEmpty) await selectAudioTrack(match.first.id);
         }
         if (_subtitleOption != null) {
           unawaited(loadSubtitle(_subtitleOption!, quiet: true));
+        } else if (changedMedia) {
+          final savedSub = _sp?.getString('sub_$memoryId');
+          if (savedSub != null && savedSub.isNotEmpty) {
+            final match = subtitleOptions.where((o) => o.lang == savedSub);
+            if (match.isNotEmpty) unawaited(loadSubtitle(match.first, quiet: true));
+          }
         }
         _startSaveTimer();
         error = null;
@@ -387,8 +419,12 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   }
 
   String _friendlyError(Object? e) {
-    final raw = e?.toString() ?? '';
+    var raw = e?.toString() ?? '';
+    raw = raw.replaceFirst(RegExp(r'^(Bad state|Exception|StateError):\s*'), '').trim();
     final lower = raw.toLowerCase();
+    if (lower.contains('is not loaded') || lower.startsWith('the extension')) {
+      return raw;
+    }
     if (lower.contains('timeout') || lower.contains('timed out')) {
       return 'The source took too long to respond.';
     }
@@ -470,6 +506,13 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
         final match = audioTracks.where((t) => audioKey(t) == _audioPreferred || t.id == _audioPreferred);
         if (match.isNotEmpty) await selectAudioTrack(match.first.id);
       }
+      final extra = streams[next].subtitles;
+      if (extra.isNotEmpty) {
+        providerSubtitles = _dedupeSubtitles([...providerSubtitles, ...extra]);
+      }
+      if (_subtitleOption != null) {
+        unawaited(loadSubtitle(_subtitleOption!, quiet: true));
+      }
       switchingSource = false;
       notifyListeners();
       return;
@@ -489,35 +532,70 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   }
 
   Future<void> loadAudioTracks() async {
-    try {
-      final tracks = await controller?.getAudioTracks() ?? const <VideoAudioTrack>[];
-      audioTracks = tracks;
-      final selected = tracks.where((t) => t.isSelected);
-      audioTrackId = selected.isNotEmpty ? selected.first.id : (tracks.isNotEmpty ? tracks.first.id : null);
-    } catch (_) {
+    if (controller == null) {
       audioTracks = [];
       audioTrackId = null;
+      audioAvailability = AudioTrackAvailability.unknown;
+      notifyListeners();
+      return;
+    }
+    try {
+      final tracks = await controller!.getAudioTracks();
+      audioTracks = tracks;
+      audioAvailability = AudioTrackAvailability.supported;
+      // Prefer the track the engine already plays, not whichever comes first.
+      final selected = tracks.where((t) => t.isSelected);
+      audioTrackId = selected.isNotEmpty
+          ? selected.first.id
+          : (tracks.isNotEmpty ? tracks.first.id : null);
+    } catch (e) {
+      // Desktop (media_kit) does not implement audio track listing at all.
+      audioTracks = [];
+      audioTrackId = null;
+      audioAvailability = AudioTrackAvailability.unsupported;
+      debugPrint('[player] audio track listing unavailable on this engine: $e');
     }
     notifyListeners();
   }
 
   /// Stable description of an audio track across stream switches (track ids
-  /// from ExoPlayer are per-session, language/codec/label are not).
+  /// from ExoPlayer are per-session; language, channel count and codec are
+  /// not, so the persisted choice matches again after failover).
   static String audioKey(VideoAudioTrack t) =>
-      '${t.language ?? ''}|${t.label ?? ''}|${t.codec ?? ''}';
+      '${t.language ?? ''}|${t.label ?? ''}|${t.codec ?? ''}|${t.channelCount ?? ''}';
+
+  String? audioKeyForId(String? id) {
+    if (id == null) return null;
+    final match = audioTracks.where((t) => t.id == id);
+    return match.isNotEmpty ? audioKey(match.first) : null;
+  }
+
+  /// Index of the track currently selected by the engine.
+  int get selectedAudioIndex {
+    final byId = audioTracks.indexWhere((t) => t.id == audioTrackId);
+    if (byId >= 0) return byId;
+    final byFlag = audioTracks.indexWhere((t) => t.isSelected);
+    return byFlag;
+  }
 
   Future<void> selectAudioTrack(String id) async {
+    final previous = audioTrackId;
     try {
       final match = audioTracks.where((t) => t.id == id);
       final key = match.isNotEmpty ? audioKey(match.first) : id;
       await controller?.selectAudioTrack(id);
       audioTrackId = id;
       _audioPreferred = key;
+      audioAvailability = AudioTrackAvailability.supported;
+      audioError = null;
       final memory = _memoryId;
-      if (memory != null) _sp?.setString('audio_$memory', key);
+      if (memory != null) await _sp?.setString('audio_$memory', key);
       notifyListeners();
     } catch (e) {
+      audioTrackId = previous;
+      audioError = 'Could not switch audio track on this stream.';
       debugPrint('[player] audio track switch failed: $e');
+      notifyListeners();
     }
   }
 
@@ -531,7 +609,31 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     notifyListeners();
   }
 
+  /// All subtitle tracks for the current title: provider tracks first, then
+  /// tracks discovered by the player menu. Duplicate languages collapse.
+  List<SubtitleOption> get subtitleOptions => _dedupeSubtitles([...providerSubtitles, ...extraSubtitles]);
+
+  static List<SubtitleOption> _dedupeSubtitles(Iterable<SubtitleOption> options) {
+    final out = <SubtitleOption>[];
+    for (final o in options) {
+      if (o.url.isEmpty) continue;
+      if (out.any((x) => x.url == o.url || (x.lang == o.lang && x.lang.isNotEmpty))) continue;
+      out.add(o);
+    }
+    return out;
+  }
+
   Future<void> loadSubtitle(SubtitleOption option, {bool quiet = false}) async {
+    final cached = _subtitleCache[option.url];
+    if (cached != null && cached.isNotEmpty) {
+      cues = cached;
+      subtitleLang = option.lang;
+      _subtitleOption = option;
+      subtitleError = null;
+      subtitleLoading = false;
+      notifyListeners();
+      return;
+    }
     subtitleLoading = true;
     if (!quiet) subtitleError = null;
     notifyListeners();
@@ -539,15 +641,18 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
       final res = await http.get(Uri.parse(option.url), headers: const {'User-Agent': 'Mozilla/5.0'}).timeout(const Duration(seconds: 12));
       final parsed = parseSubtitles(res.body);
       if (parsed.isEmpty) throw StateError('empty subtitle');
+      _subtitleCache[option.url] = parsed;
       cues = parsed;
       subtitleLang = option.lang;
       _subtitleOption = option;
       subtitleError = null;
       subtitleLoading = false;
+      final id = _memoryId;
+      if (id != null) unawaited(_sp?.setString('sub_$id', option.lang) ?? Future<void>.value());
       notifyListeners();
     } catch (_) {
       subtitleLoading = false;
-      subtitleError = 'Could not load $option.lang subtitles.';
+      subtitleError = 'Could not load ${option.lang} subtitles.';
       notifyListeners();
     }
   }
@@ -558,31 +663,127 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     _subtitleOption = null;
     subtitleError = null;
     subtitleLoading = false;
+    final id = _memoryId;
+    if (id != null) unawaited(_sp?.remove('sub_$id') ?? Future<void>.value());
     notifyListeners();
+  }
+
+  /// V key / CC button: cycles Off -> first track -> ... -> Off.
+  Future<void> cycleSubtitle() async {
+    final list = subtitleOptions;
+    if (list.isEmpty) {
+      if (cues.isEmpty) return;
+      clearSubtitle();
+      return;
+    }
+    SubtitleOption? active = _subtitleOption;
+    if (active == null && subtitleLang.isNotEmpty) {
+      for (final o in list) {
+        if (o.lang == subtitleLang) {
+          active = o;
+          break;
+        }
+      }
+    }
+    if (active == null) {
+      await loadSubtitle(list.first);
+      return;
+    }
+    final chosen = active;
+    final idx = list.indexWhere((o) => o.url == chosen.url || (o.lang == chosen.lang && o.lang.isNotEmpty));
+    if (idx < 0 || idx + 1 >= list.length) {
+      clearSubtitle();
+      return;
+    }
+    await loadSubtitle(list[idx + 1]);
+  }
+
+  /// Short label for the CC button: the active language or 'CC'.
+  String get subtitleBadge {
+    if (subtitleLoading) return '…';
+    if (subtitleLang.isNotEmpty) return subtitleLang.toUpperCase();
+    return 'CC';
   }
 
   SubtitleCue? activeCue() {
     final c = controller;
     if (c == null || cues.isEmpty) return null;
     final pos = c.value.position - captionOffset;
-    for (final cue in cues) {
-      if (cue.activeAt(pos)) return cue;
+    // Cues are sorted by start time: binary search for the cue covering pos,
+    // then scan back a little for overlapping/stacked cues.
+    var lo = 0;
+    var hi = cues.length - 1;
+    var lastBefore = -1;
+    while (lo <= hi) {
+      final mid = (lo + hi) >> 1;
+      final cue = cues[mid];
+      if (pos < cue.start) {
+        hi = mid - 1;
+      } else if (pos > cue.end) {
+        lastBefore = mid;
+        lo = mid + 1;
+      } else {
+        return cue;
+      }
+    }
+    for (var i = lastBefore; i >= 0 && i >= lastBefore - 4; i--) {
+      if (cues[i].activeAt(pos)) return cues[i];
     }
     return null;
   }
 
+  static final RegExp _subTimestamp = RegExp(
+    r'(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})',
+  );
+  static final RegExp _subTags = RegExp(r'<[^>]*>|\{[^}]*\}');
+  static final RegExp _subIndexLine = RegExp(r'^\d+$');
+
+  /// Parses SRT and WebVTT (including `mm:ss.mmm` timestamps), strips HTML
+  /// and ASS style tags, and returns cues sorted by start time.
   static List<SubtitleCue> parseSubtitles(String raw) {
     final out = <SubtitleCue>[];
-    final blocks = raw.replaceAll('\r', '').split(RegExp(r'\n\n+'));
-    final ts = RegExp(r'(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})');
+    final cleaned = raw.replaceAll('\r', '').replaceAll('\uFEFF', '');
+    final blocks = cleaned.split(RegExp(r'\n\s*\n+'));
     for (final b in blocks) {
-      final m = ts.firstMatch(b);
+      final m = _subTimestamp.firstMatch(b);
       if (m == null) continue;
-      final start = Duration(hours: int.parse(m.group(1)!), minutes: int.parse(m.group(2)!), seconds: int.parse(m.group(3)!), milliseconds: int.parse(m.group(4)!.padRight(3, '0')));
-      final end = Duration(hours: int.parse(m.group(5)!), minutes: int.parse(m.group(6)!), seconds: int.parse(m.group(7)!), milliseconds: int.parse(m.group(8)!.padRight(3, '0')));
-      final lines = b.split('\n').where((l) => !l.contains('-->') && !RegExp(r'^\d+$').hasMatch(l.trim()) && !l.trim().startsWith('WEBVTT')).join('\n').trim();
-      if (lines.isNotEmpty) out.add(SubtitleCue(start, end, lines));
+      int h(String? v) => v == null ? 0 : int.parse(v);
+      final start = Duration(
+        hours: h(m.group(1)),
+        minutes: int.parse(m.group(2)!),
+        seconds: int.parse(m.group(3)!),
+        milliseconds: int.parse(m.group(4)!.padRight(3, '0')),
+      );
+      final end = Duration(
+        hours: h(m.group(5)),
+        minutes: int.parse(m.group(6)!),
+        seconds: int.parse(m.group(7)!),
+        milliseconds: int.parse(m.group(8)!.padRight(3, '0')),
+      );
+      final text = b
+          .split('\n')
+          .where((l) {
+            final t = l.trim();
+            return t.isNotEmpty &&
+                !t.contains('-->') &&
+                !_subIndexLine.hasMatch(t) &&
+                !t.startsWith('WEBVTT') &&
+                !t.startsWith('NOTE ') &&
+                !t.startsWith('Kind:') &&
+                !t.startsWith('Language:');
+          })
+          .map((l) => l
+              .replaceAll(_subTags, '')
+              .replaceAll(r'\N', '\n')
+              .replaceAll(r'\n', '\n')
+              .replaceAll(r'\h', ' ')
+              .trim())
+          .where((l) => l.isNotEmpty)
+          .join('\n')
+          .trim();
+      if (text.isNotEmpty) out.add(SubtitleCue(start, end, text));
     }
+    out.sort((a, b) => a.start.compareTo(b.start));
     return out;
   }
 
@@ -681,10 +882,22 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     await controller?.dispose();
     controller = null;
     item = null;
+    currentEpisode = null;
     minimized = false;
     switchingSource = false;
     allSourcesFailed = false;
     error = null;
+    audioTracks = [];
+    audioTrackId = null;
+    audioAvailability = AudioTrackAvailability.unknown;
+    audioError = null;
+    cues = [];
+    subtitleLang = '';
+    _subtitleOption = null;
+    subtitleError = null;
+    subtitleLoading = false;
+    providerSubtitles = const [];
+    extraSubtitles = const [];
     notifyListeners();
   }
 
@@ -829,15 +1042,26 @@ String audioLanguageName(String? raw) {
 
 /// Best display label for an audio track: label, language name, then codec.
 String audioTrackLabel(VideoAudioTrack t) {
-  final label = (t.label ?? '').trim();
+  final rawLabel = (t.label ?? '').trim();
   final lang = audioLanguageName(t.language);
+  var label = rawLabel;
+  // Some engines report the raw language code as the label ("eng", "hi").
+  if (rawLabel.isNotEmpty && RegExp(r'^[a-zA-Z]{2,3}$').hasMatch(rawLabel)) {
+    final mapped = audioLanguageName(rawLabel);
+    if (mapped.isNotEmpty) label = mapped;
+  }
   if (label.isNotEmpty) {
-    // Avoid "English • English" when the label already repeats the language.
-    if (lang.isNotEmpty && label.toLowerCase() == lang.toLowerCase()) return label;
-    return label;
+    // Avoid "English · English" when the label already names the language.
+    if (lang.isEmpty || label.toLowerCase() == lang.toLowerCase() || label.toLowerCase().contains(lang.toLowerCase())) {
+      return label;
+    }
+    return '$lang · $label';
   }
   if (lang.isNotEmpty) return lang;
   final codec = (t.codec ?? '').trim();
   if (codec.isNotEmpty) return codec.toUpperCase();
   return 'Audio track';
 }
+
+/// Whether the current player engine can list/switch audio tracks.
+enum AudioTrackAvailability { unknown, supported, unsupported }

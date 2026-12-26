@@ -25,8 +25,8 @@ public class Context {
 
     private final File dataDir;
     private final Map<String, SharedPreferences> prefs = new ConcurrentHashMap<>();
-    private final Resources resources = new Resources();
-    private final AssetManager assets = new AssetManager();
+    private Resources resources = new Resources();
+    private AssetManager assets = new AssetManager();
 
     public Context() {
         this(new File(System.getProperty("streamix.workdir", System.getProperty("java.io.tmpdir")), "context"));
@@ -45,6 +45,12 @@ public class Context {
     public String getPackageName() { return "com.streamix.app"; }
     public Resources getResources() { return resources; }
     public AssetManager getAssets() { return assets; }
+
+    /** Points the asset and string-resource lookups at an unpacked extension resource dir. */
+    public void useResourceDir(File dir) {
+        resources = new Resources(dir);
+        assets = new AssetManager(dir);
+    }
     public android.content.pm.PackageManager getPackageManager() { return new android.content.pm.PackageManager(); }
     public Context getApplicationContext() { return this; }
     public Object getSystemService(String name) {

@@ -4,16 +4,16 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
+import 'collection_sheet.dart';
+import 'library_button.dart';
 import '../models.dart';
 import '../player_session.dart';
 import '../screens/channel_screen.dart';
 import '../screens/detail_screen.dart';
 import '../screens/player_screen.dart';
 import '../watch/watch_page.dart';
-import '../services/castle.dart';
-import '../services/pornhat.dart';
+import '../services/playback_resolver.dart';
 import '../services/provider_registry.dart';
-import '../services/youtube.dart';
 import '../theme.dart';
 import 'common.dart';
 import 'primitives/app_message.dart';
@@ -84,45 +84,12 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
     }
 
     final playedEpisode = episode;
-    final source = item.source;
     final media = item;
 
     // One unified pipeline: resolve on demand while the player is already on
     // screen showing its loading frame, then connect with Retry on failure.
-    Future<List<StreamOption>> load() async {
-      if (media.type == 'short') {
-        if (media.streamUrl.isNotEmpty) {
-          return [StreamOption(url: media.streamUrl, label: 'Auto')];
-        }
-        return YoutubeService.streamOptions(media.id);
-      }
-      // Extension-sourced items must use the provider before any built-in
-      // type-based routing (a provider may tag items as adult, etc.).
-      final extension = ProviderRegistry.instance.providerFromSource(source);
-      if (extension != null) {
-        return ProviderRegistry.instance.loadLinks(
-          extension,
-          media.id,
-          episode?.data.isNotEmpty == true ? episode!.data : media.streamUrl,
-        );
-      }
-      if (media.type == 'adult') {
-        if (media.streamUrl.isNotEmpty) {
-          return [
-            StreamOption(
-              url: media.streamUrl,
-              label: 'Auto',
-              headers: const {
-                'Referer': 'https://fikfap.com/',
-                'Origin': 'https://fikfap.com',
-              },
-            ),
-          ];
-        }
-        return PornHatService.streams(media.id);
-      }
-      return CastleService.streams(media, episode: episode);
-    }
+    // resolveStreams handles extension items before any built-in type routing.
+    Future<List<StreamOption>> load() => resolveStreams(media, episode: playedEpisode);
 
     unawaited(session.start(media, episode: playedEpisode, loader: load));
     nav.push(MaterialPageRoute(
@@ -142,83 +109,70 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
       return;
     }
     // Extension series need the provider's own episode payload (Episode.data),
-    // which is not stored on the progress row; fetch the detail once to get it.
-    var data = '';
+    // which is not stored on the progress row; fetch the detail once to get it
+    // (along with the real title and thumbnail of the next episode).
+    EpisodeItem? resolved;
     final extension = ProviderRegistry.instance.providerFromSource(item.source);
     if (extension != null) {
       try {
         final detail = await ProviderRegistry.instance.load(extension, item.id);
         for (final e in detail?.episodes ?? const <EpisodeItem>[]) {
           if (e.season == progress.nextSeason && e.episode == progress.nextEpisode) {
-            data = e.data;
+            resolved = e;
             break;
           }
         }
       } catch (_) {}
     }
     if (!mounted) return;
-    final ep = EpisodeItem(
-      id: '${item.id}:${progress.nextSeason}:${progress.nextEpisode}',
-      title: progress.nextEpisodeTitle,
-      season: progress.nextSeason,
-      episode: progress.nextEpisode,
-      data: data,
-    );
+    final ep = resolved ??
+        EpisodeItem(
+          id: '${item.id}:${progress.nextSeason}:${progress.nextEpisode}',
+          title: progress.nextEpisodeTitle,
+          season: progress.nextSeason,
+          episode: progress.nextEpisode,
+        );
     await _play(episode: ep);
   }
 
   Future<void> _addToCollection(String label, String defaultName) async {
-    final controller = TextEditingController(text: defaultName);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        title: Text(label),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: 'Name'),
-          onSubmitted: (v) => Navigator.pop(dialogCtx, v),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialogCtx), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(dialogCtx, controller.text), child: const Text('Save')),
-        ],
-      ),
+    await showAddToCollectionSheet(
+      context,
+      SavedEntry.fromMedia(item),
+      title: label,
+      newLabel: label.contains('playlist') ? 'New playlist…' : 'New collection…',
+      defaultName: defaultName,
     );
-    controller.dispose();
-    final clean = (name ?? '').trim();
-    if (clean.isEmpty || !mounted) return;
-    await context.read<AppState>().addToCollection(clean, SavedEntry.fromMedia(item));
-    _snack('Added to "$clean".');
   }
 
   Future<void> _toggleLiked() async {
-    final app = context.read<AppState>();
-    final wasLiked = app.isLiked(item.id);
-    await app.toggleLiked(item.id, entry: SavedEntry.fromMedia(item));
-    _snack(wasLiked ? 'Removed from Liked.' : 'Added to Liked.');
-    setState(() {});
+    await toggleLikedEntry(context, SavedEntry.fromMedia(item));
+    if (mounted) setState(() {});
   }
 
   Future<void> _toggleWatchlist() async {
-    final app = context.read<AppState>();
-    final wasSaved = app.inWatchlist(item.id);
-    await app.toggleWatchlist(SavedEntry.fromMedia(item));
-    _snack(wasSaved ? 'Removed from Library.' : 'Added to Library.');
-    setState(() {});
+    await toggleLibraryEntry(context, SavedEntry.fromMedia(item));
+    if (mounted) setState(() {});
   }
 
   Future<void> _toggleWatched() async {
     final app = context.read<AppState>();
-    final watched = app.progressFor(item.id)?.finished ?? false;
+    final previous = app.progressFor(item.id);
+    final watched = previous?.finished ?? false;
     if (watched) {
       await app.markUnwatched(item.id);
-      _snack('Marked as unwatched.');
+      if (mounted && previous != null) showUndoMessage(context, 'Marked as unwatched.', () => app.restoreProgress([previous]));
     } else {
       await app.markWatched(item);
-      _snack('Marked as watched.');
+      if (mounted) showUndoMessage(context, 'Marked as watched.', () {
+        if (previous != null) {
+          app.restoreProgress([previous]);
+        } else {
+          app.removeProgress(item.id, type: item.type);
+        }
+      });
     }
-    setState(() {});
+    if (mounted) setState(() {});
   }
 
   void _openChannel() {
@@ -238,8 +192,8 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final profile = app.profile;
-    final liked = app.isLiked(item.id);
-    final saved = app.inWatchlist(item.id);
+    final liked = app.isLiked(item.id, type: item.type);
+    final saved = app.inWatchlist(item.id, type: item.type);
     final watched = app.progressFor(item.id)?.finished ?? false;
     final isYt = profile == ProfileType.youtube;
     final isAdult = profile == ProfileType.adult;
@@ -248,13 +202,18 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
 
     final actions = <Widget>[
       _action(Icons.play_arrow_rounded, 'Play', _play, accent),
-      _action(saved ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined, saved ? 'Remove from Library' : 'Add to Library', _toggleWatchlist),
-      _action(liked ? Icons.favorite : Icons.favorite_border, liked ? 'Unlike' : 'Like', _toggleLiked),
+      _action(saved ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined, saved ? 'In Library' : 'Add to Library', _toggleWatchlist),
+      _action(liked ? Icons.favorite : Icons.favorite_border, liked ? 'Liked' : 'Like', _toggleLiked),
       _action(watched ? Icons.visibility_off_outlined : Icons.visibility_outlined, watched ? 'Mark as unwatched' : 'Mark as watched', _toggleWatched),
       _action(Icons.share_outlined, isYt ? 'Copy link' : 'Share link', _copyLink),
       if (widget.source == 'history') _action(Icons.delete_outline, 'Remove from history', () async {
-        await context.read<AppState>().removeHistory(item.id);
-            if (mounted) Navigator.pop(context, true);
+        final app = context.read<AppState>();
+        final existing = app.history.where((h) => h.id == item.id).toList();
+        await app.removeHistory(item.id);
+        if (mounted) Navigator.pop(context, true);
+        if (existing.isNotEmpty && context.mounted) {
+          showUndoMessage(context, 'Removed from history.', () => app.restoreHistory(existing));
+        }
       }),
       if (widget.source == 'home') ...[
         _action(Icons.thumb_down_alt_outlined, 'Not interested', () async {
@@ -282,8 +241,17 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
             app.isSubscribed(item.channelId) ? Icons.notifications_active_outlined : Icons.notifications_none,
             app.isSubscribed(item.channelId) ? 'Unsubscribe' : 'Subscribe to channel',
             () async {
-              await context.read<AppState>().toggleSubscription(item.channelId);
-                        setState(() {});
+              final a = context.read<AppState>();
+              final was = a.isSubscribed(item.channelId);
+              await a.setSubscribed(item.channelId, !was);
+              if (mounted) {
+                showUndoMessage(
+                  context,
+                  was ? 'Unsubscribed from channel.' : 'Subscribed to channel.',
+                  () => a.setSubscribed(item.channelId, was),
+                );
+                setState(() {});
+              }
             },
           ),
       ],

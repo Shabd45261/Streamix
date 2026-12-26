@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../app_state.dart';
+import '../design/color.dart';
 import '../design/motion.dart';
 import '../design/tokens.dart';
 import '../design/ui_settings.dart';
@@ -11,6 +12,7 @@ import '../models.dart';
 import '../player_session.dart';
 import '../profiles/profile_scope.dart';
 import '../screens/channel_screen.dart';
+import '../screens/collection_screen.dart';
 import '../screens/player_screen.dart';
 import '../screens/shorts_screen.dart';
 import '../services/castle.dart';
@@ -18,9 +20,12 @@ import '../services/pornhat.dart';
 import '../services/youtube.dart';
 import '../services/youtube_account.dart';
 import '../utils/chapters.dart';
+import '../widgets/collection_sheet.dart';
 import '../widgets/common.dart';
+import '../widgets/library_button.dart';
 import '../widgets/media_actions.dart';
 import '../widgets/primitives/app_message.dart';
+import '../widgets/primitives/app_sheet.dart';
 import '../widgets/primitives/reveal.dart';
 import '../widgets/primitives/skeleton.dart';
 import '../widgets/primitives/toggle_chip.dart';
@@ -41,7 +46,10 @@ class WatchPage extends StatefulWidget {
   /// Opened from "Details": scrolls the details card into view.
   final bool openDetails;
 
-  const WatchPage({super.key, required this.item, this.episode, this.openDetails = false});
+  /// Where playback should start (Continue watching from Library).
+  final Duration? startAt;
+
+  const WatchPage({super.key, required this.item, this.episode, this.openDetails = false, this.startAt});
 
   @override
   State<WatchPage> createState() => _WatchPageState();
@@ -50,6 +58,7 @@ class WatchPage extends StatefulWidget {
 class _WatchPageState extends State<WatchPage> {
   late EpisodeItem? _episode = widget.episode;
   late MediaItem _item = widget.item;
+  Duration? _startAt;
   bool _loading = true;
   bool _failed = false;
   bool _detailsOpen = false;
@@ -70,6 +79,7 @@ class _WatchPageState extends State<WatchPage> {
   @override
   void initState() {
     super.initState();
+    _startAt = widget.startAt;
     _open();
     _loadRelated();
     _loadDetails();
@@ -131,6 +141,7 @@ class _WatchPageState extends State<WatchPage> {
     if (oldWidget.item.id != widget.item.id) {
       _episode = widget.episode;
       _item = widget.item;
+      _startAt = widget.startAt;
       _season = null;
       _detailsOpen = widget.openDetails;
       _autoplayCancelled = false;
@@ -156,15 +167,21 @@ class _WatchPageState extends State<WatchPage> {
 
   Future<void> _open() async {
     final session = context.read<PlayerSession>();
-    // Already playing this item (returning from the full player): do not
-    // restart it, just reattach the host.
-    if (session.item?.id == widget.item.id && (session.hasVideo || session.loading)) {
+    // Already playing this item and episode (returning from the full player):
+    // do not restart it, just reattach the host. A different episode must go
+    // through the launcher again.
+    final current = session.currentEpisode;
+    final sameEpisode = _episode == null || current == null || current.id == _episode!.id || current.season == _episode!.season && current.episode == _episode!.episode;
+    if (session.item?.id == widget.item.id && sameEpisode && (session.hasVideo || session.loading)) {
       setState(() {
         _loading = false;
         _failed = false;
+        if (_episode == null && current != null) _episode = current;
       });
       return;
     }
+    final startAt = _startAt;
+    _startAt = null;
     setState(() {
       _loading = true;
       _failed = false;
@@ -175,7 +192,7 @@ class _WatchPageState extends State<WatchPage> {
     if (!mounted) return;
     var ok = false;
     try {
-      ok = await openWatch(context, widget.item, episode: _episode);
+      ok = await openWatch(context, widget.item, episode: _episode, startAt: startAt);
     } catch (_) {
       ok = false;
     }
@@ -183,6 +200,7 @@ class _WatchPageState extends State<WatchPage> {
     setState(() {
       _loading = false;
       _failed = !ok;
+      if (_episode == null && session.currentEpisode != null) _episode = session.currentEpisode;
     });
   }
 
@@ -244,25 +262,78 @@ class _WatchPageState extends State<WatchPage> {
   }
 
   Future<void> _addToPlaylist() async {
-    final app = context.read<AppState>();
-    final controller = TextEditingController(text: app.collectionNames.isNotEmpty ? app.collectionNames.first : 'My playlist');
-    final name = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Add to playlist'),
-        content: TextField(controller: controller, autofocus: true, decoration: const InputDecoration(hintText: 'Playlist name')),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, controller.text), child: const Text('Save')),
-        ],
-      ),
+    await showAddToCollectionSheet(
+      context,
+      _savedEntry(_item),
+      title: 'Add to playlist',
+      newLabel: 'New playlist…',
+      defaultName: 'My playlist',
     );
-    controller.dispose();
-    final clean = (name ?? '').trim();
-    if (clean.isEmpty || !mounted) return;
-    await app.createCollection(clean);
-    await app.addToCollection(clean, _savedEntry(_item));
-    if (mounted) showAppMessage(context, 'Added to "$clean".');
+  }
+
+  /// Shows the profile's followed channels with Unfollow / Open actions, and
+  /// offers it as the destination after following.
+  Future<void> _showSubscriptions() async {
+    await showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => Builder(builder: (ctx) {
+        final app = ctx.watch<AppState>();
+        final channels = app.subscribedChannels;
+        return AppSheet(
+          children: [
+            Text('Following (${channels.length})', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+            const SizedBox(height: Space.s),
+            if (channels.isEmpty)
+              Text('Not following any channels yet.', style: TextStyle(color: Theme.of(ctx).colorScheme.onSurfaceVariant, fontSize: 12.5))
+            else
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final id in channels)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.person_outline_rounded),
+                        title: Text(id == _item.channelId && _item.channelName.isNotEmpty ? _item.channelName : id, maxLines: 1, overflow: TextOverflow.ellipsis),
+                        subtitle: Text('Channel', style: TextStyle(fontSize: 11, color: Theme.of(ctx).colorScheme.onSurfaceVariant)),
+                        trailing: TextButton(
+                          onPressed: () async {
+                            await app.setSubscribed(id, false);
+                            if (ctx.mounted) showAppMessage(ctx, 'Unfollowed.', action: SnackBarAction(label: 'Undo', onPressed: () => app.setSubscribed(id, true)));
+                          },
+                          child: const Text('Unfollow'),
+                        ),
+                        onTap: () {
+                          Navigator.pop(sheetCtx);
+                          Navigator.push(context, MaterialPageRoute(builder: (_) => ChannelScreen(channelId: id, channelName: id == _item.channelId ? _item.channelName : '', source: ProfileScope.specOf(context).shortsContext ?? 'youtube')));
+                        },
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        );
+      }),
+    );
+  }
+
+  Future<void> _toggleFollow() async {
+    final app = context.read<AppState>();
+    final id = _item.channelId;
+    if (id.isEmpty) return;
+    final was = app.isSubscribed(id);
+    await app.setSubscribed(id, !was);
+    if (!mounted) return;
+    if (was) {
+      showUndoMessage(context, 'Unfollowed ${_item.channelName.isNotEmpty ? _item.channelName : 'channel'}.', () => app.setSubscribed(id, true));
+    } else {
+      showAppMessage(
+        context,
+        'Following ${_item.channelName.isNotEmpty ? _item.channelName : 'channel'}.',
+        tone: AppMessageTone.success,
+        action: SnackBarAction(label: 'View', onPressed: () { if (mounted) _showSubscriptions(); }),
+      );
+    }
   }
 
   @override
@@ -413,7 +484,7 @@ class _WatchPageState extends State<WatchPage> {
       if (spec.watch.showFollow && item.channelId.isNotEmpty)
         FilledButton.tonal(
           style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-          onPressed: () => app.toggleSubscription(item.channelId),
+          onPressed: app.isSubscribed(item.channelId) ? _showSubscriptions : _toggleFollow,
           child: Text(app.isSubscribed(item.channelId) ? 'Following' : 'Follow'),
         ),
     ]);
@@ -422,8 +493,8 @@ class _WatchPageState extends State<WatchPage> {
   Widget _actionRow(ProfileSpec spec) {
     final app = context.watch<AppState>();
     final item = _item;
-    final liked = app.isLiked(item.id);
-    final saved = app.inWatchlist(item.id);
+    final liked = app.isLiked(item.id, type: item.type);
+    final saved = app.inWatchlist(item.id, type: item.type);
     final buttons = <Widget>[];
     for (final action in spec.watch.actions) {
       switch (action) {
@@ -432,7 +503,10 @@ class _WatchPageState extends State<WatchPage> {
             icon: liked ? Icons.favorite : Icons.favorite_border,
             label: liked ? 'Liked' : 'Like',
             selected: liked,
-            onTap: () => app.toggleLiked(item.id, entry: _savedEntry(item)),
+            onTap: () async {
+              await toggleLikedEntry(context, _savedEntry(item));
+              if (mounted) setState(() {});
+            },
           ));
         case WatchAction.dislike:
           // Placeholder action: no dislike backend exists, so nothing is shown.
@@ -442,18 +516,7 @@ class _WatchPageState extends State<WatchPage> {
             icon: saved ? Icons.bookmark : Icons.bookmark_add_outlined,
             label: saved ? 'In Library' : 'Add to Library',
             selected: saved,
-            onTap: () async {
-              final wasSaved = app.inWatchlist(item.id);
-              await app.toggleWatchlist(_savedEntry(item));
-              if (mounted) {
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(SnackBar(
-                    content: Text(wasSaved ? 'Removed from Library.' : 'Added to Library.'),
-                    duration: const Duration(seconds: 2),
-                  ));
-              }
-            },
+            onTap: () => toggleLibraryEntry(context, _savedEntry(item)),
           ));
         case WatchAction.share:
           buttons.add(_action(icon: Icons.share_outlined, label: 'Share', onTap: _share));
@@ -670,13 +733,18 @@ class _WatchPageState extends State<WatchPage> {
     }
 
     if (spec.watch.infoSections.contains(WatchInfoSection.inPlaylists)) {
-      final inLists = app.collectionNames.where((n) => app.collectionEntries(n).any((e) => e.id == item.id)).toList();
+      final inLists = app.collectionsContaining(item.id);
       if (inLists.isNotEmpty) {
         out.add(const SectionTitle('In playlists'));
         out.add(Padding(
           padding: const EdgeInsets.symmetric(horizontal: Space.page),
           child: Wrap(spacing: Space.s, runSpacing: Space.s, children: [
-            for (final name in inLists) ToggleChip(label: name, selected: true, onTap: () {}),
+            for (final name in inLists)
+              ToggleChip(
+                label: name,
+                selected: true,
+                onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => CollectionScreen(name: name))),
+              ),
           ]),
         ));
       }
@@ -695,11 +763,11 @@ class _WatchPageState extends State<WatchPage> {
               LinearProgressIndicator(value: progress.fraction, minHeight: 4),
               const SizedBox(height: Space.s),
               Text('${(progress.fraction * 100).round()}% watched   •   last watched ${_ago(progress.updatedAt)}', style: const TextStyle(fontSize: 12)),
-              if (app.inWatchlist(item.id) || app.isLiked(item.id)) ...[
+              if (app.inWatchlist(item.id, type: item.type) || app.isLiked(item.id, type: item.type)) ...[
                 const SizedBox(height: Space.s),
                 Wrap(spacing: Space.s, runSpacing: Space.s, children: [
-                  if (app.inWatchlist(item.id)) ToggleChip(label: 'In Library', selected: true, onTap: () => app.removeFromWatchlist(item.id)),
-                  if (app.isLiked(item.id)) ToggleChip(label: 'Liked', selected: true, onTap: () => app.toggleLiked(item.id)),
+                  if (app.inWatchlist(item.id, type: item.type)) ToggleChip(label: 'In Library', selected: true, onTap: () => toggleLibraryEntry(context, _savedEntry(item))),
+                  if (app.isLiked(item.id, type: item.type)) ToggleChip(label: 'Liked', selected: true, onTap: () => toggleLikedEntry(context, _savedEntry(item))),
                 ]),
               ],
               const SizedBox(height: Space.s),
@@ -712,7 +780,17 @@ class _WatchPageState extends State<WatchPage> {
                 ),
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
-                  onPressed: () => app.markWatched(item),
+                  onPressed: () {
+                    final previous = app.progressFor(item.id);
+                    app.markWatched(item);
+                    showUndoMessage(context, 'Marked as watched.', () {
+                      if (previous != null) {
+                        app.restoreProgress([previous]);
+                      } else {
+                        app.removeProgress(item.id, type: item.type);
+                      }
+                    });
+                  },
                   icon: const Icon(Icons.check, size: Sizes.iconSmall),
                   label: const Text('Mark as watched'),
                 ),
@@ -977,7 +1055,7 @@ class _WatchPageState extends State<WatchPage> {
     final overlay = Overlay.of(context).context.findRenderObject();
     if (overlay is! RenderBox) return;
     final position = RelativeRect.fromRect(Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1), Offset.zero & overlay.size);
-    final saved = app.inWatchlist(m.id);
+    final saved = app.inWatchlist(m.id, type: m.type);
     final selected = await showMenu<String>(
       context: context,
       position: position,
@@ -998,7 +1076,7 @@ class _WatchPageState extends State<WatchPage> {
         if (!_queue.any((q) => q.id == m.id)) setState(() => _queue.add(m));
         showAppMessage(context, 'Added to queue.');
       case 'save':
-        await app.toggleWatchlist(_savedEntry(m));
+        await toggleLibraryEntry(context, _savedEntry(m));
       case 'share':
         final link = _shareLink(m);
         if (link.isEmpty) {
@@ -1058,13 +1136,7 @@ class _WatchPageState extends State<WatchPage> {
   /// history-free.
   Future<void> _playTrailer(String videoId) async {
     final session = context.read<PlayerSession>();
-    final url = await YoutubeService.streamUrl(videoId);
-    if (!mounted) return;
-    if (url.isEmpty) {
-      showAppMessage(context, 'Trailer not available right now.', tone: AppMessageTone.error);
-      return;
-    }
-    await session.open(
+    await session.start(
       MediaItem(
         id: 'trailer-$videoId',
         title: '${_item.title} — Trailer',
@@ -1073,8 +1145,16 @@ class _WatchPageState extends State<WatchPage> {
         channelName: _item.channelName,
         channelId: _item.channelId,
       ),
-      url,
+      recordHistory: false,
+      loader: () async {
+        final url = await YoutubeService.streamUrl(videoId);
+        return url.isEmpty ? const <StreamOption>[] : [StreamOption(url: url, label: 'Trailer')];
+      },
     );
+    if (!mounted) return;
+    if (!session.hasVideo) {
+      showAppMessage(context, 'Trailer not available right now.', tone: AppMessageTone.error);
+    }
   }
 
   Widget _trailerLane(String videoId) {
@@ -1282,14 +1362,19 @@ class _RelatedRowState extends State<_RelatedRow> {
                   Text(meta, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant)),
                 ]),
               ),
-              if (_hover)
-                IconButton(
-                  key: _menuKey,
-                  visualDensity: VisualDensity.compact,
-                  iconSize: Sizes.iconSmall,
-                  onPressed: _openMenu,
-                  icon: const Icon(Icons.more_vert),
+              if (app.inWatchlist(m.id, type: m.type))
+                const Padding(
+                  padding: EdgeInsets.only(left: 4),
+                  child: Icon(Icons.bookmark_rounded, size: 15, color: AppColors.muted),
                 ),
+              IconButton(
+                key: _menuKey,
+                visualDensity: VisualDensity.compact,
+                iconSize: Sizes.iconSmall,
+                tooltip: 'More',
+                onPressed: _openMenu,
+                icon: Icon(Icons.more_vert, color: _hover ? null : AppColors.muted),
+              ),
             ]),
           ),
         ),

@@ -14,22 +14,34 @@ import '../design/tokens.dart';
 import '../theme.dart';
 import '../utils/format.dart';
 import '../watch/watch_page.dart';
+import '../widgets/collection_sheet.dart';
 import '../widgets/common.dart';
+import '../widgets/library_button.dart';
 import '../widgets/media_actions.dart';
 import '../widgets/primitives/app_message.dart';
 import '../widgets/primitives/app_sheet.dart';
+import 'collection_screen.dart';
 import 'detail_screen.dart';
 import 'player_screen.dart';
 import 'shorts_screen.dart';
 
 enum _LibTab { continueWatching, watchlist, liked, history }
 
+enum _LibFilter { all, movies, series }
+
 enum _Sort { recent, az, movies, series }
 
 enum _HistoryFilter { all, videos, shorts }
 
 class LibraryScreen extends StatefulWidget {
-  const LibraryScreen({super.key});
+  /// Section to open on first build (spec id such as `history` or `watchlist`).
+  final String? initialTab;
+  const LibraryScreen({super.key, this.initialTab});
+
+  /// Set to true (for example by the header History button) to jump to the
+  /// History section without rebuilding the shell. Consumed resetting it to
+  /// false.
+  static final ValueNotifier<bool> openHistory = ValueNotifier<bool>(false);
 
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
@@ -39,6 +51,34 @@ class _LibraryScreenState extends State<LibraryScreen> {
   _LibTab _tab = _LibTab.continueWatching;
   _Sort _sort = _Sort.recent;
   bool _blurAdult = true;
+  _LibFilter _libFilter = _LibFilter.all;
+  bool _libSearching = false;
+  String _libQuery = '';
+  final _libSearch = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    final initial = widget.initialTab;
+    if (initial != null) {
+      final t = _tabOf(initial);
+      if (t != null) _tab = t;
+    }
+    LibraryScreen.openHistory.addListener(_onOpenHistory);
+  }
+
+  @override
+  void dispose() {
+    LibraryScreen.openHistory.removeListener(_onOpenHistory);
+    _libSearch.dispose();
+    super.dispose();
+  }
+
+  void _onOpenHistory() {
+    if (!LibraryScreen.openHistory.value) return;
+    LibraryScreen.openHistory.value = false;
+    if (mounted) setState(() => _tab = _LibTab.history);
+  }
 
   void _snack(String message) {
     showAppMessage(context, message);
@@ -135,25 +175,27 @@ class _LibraryScreenState extends State<LibraryScreen> {
   }
 
   Future<void> _addToPlaylist(String defaultName, {SavedEntry? entry}) async {
+    if (entry != null) {
+      await showAddToCollectionSheet(context, entry, title: 'Add to playlist', newLabel: 'New playlist…', defaultName: defaultName);
+      return;
+    }
     final controller = TextEditingController(text: defaultName);
     final name = await showDialog<String>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
-        title: const Text('Add to playlist'),
+        title: const Text('New playlist'),
         content: TextField(controller: controller, autofocus: true, decoration: const InputDecoration(hintText: 'Playlist name')),
         actions: [
           TextButton(onPressed: () => Navigator.pop(dialogCtx), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(dialogCtx, controller.text), child: const Text('Save')),
+          FilledButton(onPressed: () => Navigator.pop(dialogCtx, controller.text), child: const Text('Create')),
         ],
       ),
     );
     controller.dispose();
     final clean = (name ?? '').trim();
     if (clean.isEmpty || !mounted) return;
-    final app = context.read<AppState>();
-    await app.createCollection(clean);
-    if (entry != null) await app.addToCollection(clean, entry);
-    _snack(entry == null ? 'Playlist "$clean" ready.' : 'Added to "$clean".');
+    await context.read<AppState>().createCollection(clean);
+    if (mounted) _snack('Playlist "$clean" ready.');
   }
 
   String _shareLink(HistoryEntry h) {
@@ -172,18 +214,20 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ListTile(
             leading: const Icon(Icons.delete_outline),
             title: const Text('Remove from history'),
-            onTap: () {
+            onTap: () async {
               Navigator.pop(sheetCtx);
-              app.removeHistory(h.id);
+              await app.removeHistory(h.id);
+              if (mounted) {
+                showUndoMessage(context, 'Removed from history.', () => app.restoreHistory([h]));
+              }
             },
           ),
           ListTile(
-            leading: const Icon(Icons.bookmark_add_outlined),
-            title: const Text('Add to Library'),
+            leading: Icon(app.inWatchlist(h.id) ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined),
+            title: Text(app.inWatchlist(h.id) ? 'Remove from Library' : 'Add to Library'),
             onTap: () {
               Navigator.pop(sheetCtx);
-              app.addToWatchlist(SavedEntry.fromHistory(h));
-              _snack('Added to Library.');
+              toggleLibraryEntry(context, SavedEntry.fromHistory(h));
             },
           ),
           ListTile(
@@ -291,7 +335,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
     final history = app.history.where((h) => profileForHistory(h) == app.profile).toList();
     final counts = <_LibTab, int>{
       _LibTab.continueWatching: continueList.length,
-      _LibTab.watchlist: watchlist.length,
+      _LibTab.watchlist: watchlist.length + liked.length,
       _LibTab.liked: liked.length,
       _LibTab.history: history.length,
     };
@@ -324,6 +368,19 @@ class _LibraryScreenState extends State<LibraryScreen> {
             (value: '${watchlist.length}', label: 'watchlist'),
             (value: '${liked.length}', label: 'liked'),
           ],
+          actions: [
+            IconButton(
+              tooltip: _libSearching ? 'Close search' : 'Search library',
+              icon: Icon(_libSearching ? Icons.close_rounded : Icons.search_rounded, size: 20),
+              onPressed: () => setState(() {
+                _libSearching = !_libSearching;
+                if (!_libSearching) {
+                  _libQuery = '';
+                  _libSearch.clear();
+                }
+              }),
+            ),
+          ],
         ),
         SizedBox(
           height: 44,
@@ -339,16 +396,48 @@ class _LibraryScreenState extends State<LibraryScreen> {
             ],
           ]),
         ),
+        if (_libSearching)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            child: TextField(
+              key: const ValueKey('library-search'),
+              controller: _libSearch,
+              decoration: const InputDecoration(
+                hintText: 'Search your Library and history',
+                prefixIcon: Icon(Icons.search_rounded, size: 18),
+                isDense: true,
+              ),
+              onChanged: (v) => setState(() => _libQuery = v.trim()),
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 10, 0),
           // Wraps instead of overflowing when the font scale or a narrow
-          // window leaves no room for all three controls on one line.
+          // window leaves no room for all controls on one line.
           child: Wrap(
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             spacing: Space.s,
             runSpacing: Space.xs,
             children: [
+              if (active == _LibTab.watchlist)
+                PopupMenuButton<_LibFilter>(
+                  tooltip: 'Filter',
+                  initialValue: _libFilter,
+                  onSelected: (v) => setState(() => _libFilter = v),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: _LibFilter.all, child: Text('All types')),
+                    PopupMenuItem(value: _LibFilter.movies, child: Text('Movies only')),
+                    PopupMenuItem(value: _LibFilter.series, child: Text('Series only')),
+                  ],
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.filter_list_rounded, size: 17),
+                    const SizedBox(width: 5),
+                    Text(_libFilterLabel(_libFilter), style: const TextStyle(fontSize: 12)),
+                  ]),
+                )
+              else
+                const SizedBox.shrink(),
               PopupMenuButton<_Sort>(
                 tooltip: 'Sort',
                 initialValue: _sort,
@@ -373,14 +462,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   onSelected: (v) => app.setHistoryPaused(v),
                 ),
                 PopupMenuButton<String>(
+                  tooltip: 'More',
                   icon: const Icon(Icons.more_vert, size: 19),
-                  onSelected: (value) async {
-                    if (value == 'clear') {
-                      await app.clearHistory();
-                      _snack('Watch history cleared.');
-                    }
-                  },
-                  itemBuilder: (_) => const [PopupMenuItem(value: 'clear', child: Text('Clear history'))],
+                  onSelected: (value) => _sectionMenu(app, value, active),
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'clear',
+                      child: Text(switch (active) {
+                        _LibTab.continueWatching => 'Clear Continue watching',
+                        _LibTab.watchlist => 'Clear Library and Liked',
+                        _LibTab.liked => 'Clear liked',
+                        _LibTab.history => 'Clear history',
+                      }),
+                    ),
+                    const PopupMenuItem(value: 'hidden', child: Text('Hidden titles & channels…')),
+                  ],
                 ),
               ]),
             ],
@@ -393,13 +489,102 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
+  Future<void> _sectionMenu(AppState app, String value, _LibTab active) async {
+    if (value == 'hidden') {
+      await _showHiddenSheet(app);
+      return;
+    }
+    if (value != 'clear') return;
+    switch (active) {
+      case _LibTab.continueWatching:
+        final snapshot = await app.clearProgressUndoable();
+        if (mounted) showUndoMessage(context, 'Continue watching cleared.', () => app.restoreProgress(snapshot));
+      case _LibTab.watchlist:
+        final saved = await app.clearWatchlistUndoable();
+        final liked = await app.clearLikedUndoable();
+        if (mounted) {
+          showUndoMessage(context, 'Library and liked cleared.', () {
+            app.restoreWatchlist(saved);
+            app.restoreLiked(liked);
+          });
+        }
+      case _LibTab.liked:
+        final snapshot = await app.clearLikedUndoable();
+        if (mounted) showUndoMessage(context, 'Liked cleared.', () => app.restoreLiked(snapshot));
+      case _LibTab.history:
+        final snapshot = await app.clearHistoryUndoable();
+        if (mounted) showUndoMessage(context, 'Watch history cleared.', () => app.restoreHistory(snapshot));
+    }
+  }
+
+  Future<void> _showHiddenSheet(AppState app) async {
+    await showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => Builder(builder: (ctx) {
+        final a = ctx.watch<AppState>();
+        final items = a.hiddenItemIds;
+        final channels = a.hiddenChannelIds;
+        return AppSheet(
+          children: [
+            Text('Hidden titles & channels', style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800)),
+            const SizedBox(height: Space.s),
+            if (items.isEmpty && channels.isEmpty)
+              Text('Nothing is hidden in ${a.profile.label}. Use "Not interested" on a title to hide it.', style: TextStyle(color: Theme.of(ctx).colorScheme.onSurfaceVariant, fontSize: 12.5))
+            else ...[
+              if (items.isNotEmpty) ...[
+                Row(children: [
+                  Expanded(child: Text('Hidden titles (${items.length})', style: const TextStyle(fontWeight: FontWeight.w700))),
+                  TextButton(onPressed: () => a.unhideAllItems(), child: const Text('Restore all')),
+                ]),
+                for (final id in items)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: const Icon(Icons.visibility_off_outlined, size: 19),
+                    title: Text(id, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                    trailing: TextButton(onPressed: () => a.unhideItem(id), child: const Text('Restore')),
+                  ),
+              ],
+              if (channels.isNotEmpty) ...[
+                Row(children: [
+                  Expanded(child: Text('Hidden channels (${channels.length})', style: const TextStyle(fontWeight: FontWeight.w700))),
+                  TextButton(onPressed: () => a.unhideAllChannels(), child: const Text('Restore all')),
+                ]),
+                for (final id in channels)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: const Icon(Icons.person_off_outlined, size: 19),
+                    title: Text(id, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.5)),
+                    trailing: TextButton(onPressed: () => a.unhideChannel(id), child: const Text('Restore')),
+                  ),
+              ],
+            ],
+          ],
+        );
+      }),
+    );
+  }
+
   List<Widget> _moviesTabContent(AppState app, _LibTab tab, List<WatchEntry> continueList, List<WatchEntry> finished, List<SavedEntry> watchlist, List<SavedEntry> liked, List<HistoryEntry> history) {
     switch (tab) {
       case _LibTab.continueWatching:
-        final active = _sortProgress(continueList);
-        final done = _sortProgress(finished);
+        var active = _sortProgress(continueList);
+        var done = _sortProgress(finished);
+        if (_libQuery.isNotEmpty) {
+          bool match(WatchEntry e) => '${e.title} ${e.subtitle}'.toLowerCase().contains(_libQuery.toLowerCase());
+          active = active.where(match).toList();
+          done = done.where(match).toList();
+        }
         if (active.isEmpty && done.isEmpty) {
-          return [const EmptyState(message: 'Nothing in progress.\nStart watching something and it will appear here.', icon: Icons.play_circle_outline)];
+          return [
+            EmptyState(
+              message: _libQuery.isNotEmpty
+                  ? 'Nothing in progress matches "$_libQuery".'
+                  : 'Nothing in progress.\nStart watching something and it will appear here.',
+              icon: Icons.play_circle_outline,
+            ),
+          ];
         }
         return [
           if (active.isNotEmpty) ...[
@@ -411,18 +596,96 @@ class _LibraryScreenState extends State<LibraryScreen> {
           ],
         ];
       case _LibTab.watchlist:
-        final list = _sortSaved(watchlist);
-        if (list.isEmpty) return [const EmptyState(message: 'Your Library is empty.\nTap Add to Library on any movie or series.', icon: Icons.bookmark_border)];
-        return [for (final e in list) _savedCard(app, e, watchlist: true)];
+        return _libraryTab(app, watchlist, liked);
       case _LibTab.liked:
-        final list = _sortSaved(liked);
-        if (list.isEmpty) return [const EmptyState(message: 'Nothing liked yet.\nTap the heart on a short or long-press a video.', icon: Icons.favorite_border)];
-        return [for (final e in list) _savedCard(app, e, watchlist: false)];
+        var list = _sortSaved(liked);
+        if (_libQuery.isNotEmpty) list = list.where((e) => '${e.title} ${e.subtitle}'.toLowerCase().contains(_libQuery.toLowerCase())).toList();
+        if (list.isEmpty) {
+          return [
+            EmptyState(
+              message: _libQuery.isNotEmpty ? 'No liked titles match "$_libQuery".' : 'Nothing liked yet.\nTap the heart on a short or long-press a video.',
+              icon: Icons.favorite_border,
+            ),
+          ];
+        }
+        return [for (final e in list) _savedCard(app, e, watchlist: false, alsoLiked: true)];
       case _LibTab.history:
-        final list = _sortHistory(history);
-        if (list.isEmpty) return [const EmptyState(message: 'No watch history.\nVideos you open show up here.', icon: Icons.history)];
-        return [for (final e in list) _historyRow(app, e, [])];
+        var list = _sortHistory(history);
+        if (_libQuery.isNotEmpty) list = list.where((h) => '${h.title} ${h.channelName}'.toLowerCase().contains(_libQuery.toLowerCase())).toList();
+        if (list.isEmpty) {
+          return [
+            EmptyState(
+              message: _libQuery.isNotEmpty ? 'No history matches "$_libQuery".' : 'No watch history.\nVideos you open show up here.',
+              icon: Icons.history,
+            ),
+          ];
+        }
+        return [for (final e in list) _historyRow(app, e, list.where((h) => h.isShort).toList())];
     }
+  }
+
+  /// The unified Library section: watch-later items and liked items in one
+  /// list, tagged with what they are, filterable by type and searchable.
+  List<Widget> _libraryTab(AppState app, List<SavedEntry> watchlist, List<SavedEntry> liked) {
+    final likedIds = {for (final e in liked) e.id};
+    final rows = <({SavedEntry entry, bool inLib, bool liked})>[];
+    final seen = <String>{};
+    for (final e in watchlist) {
+      if (seen.add(e.id)) rows.add((entry: e, inLib: true, liked: likedIds.contains(e.id)));
+    }
+    for (final e in liked) {
+      if (seen.add(e.id)) rows.add((entry: e, inLib: false, liked: true));
+    }
+    final query = _libQuery.toLowerCase();
+    var list = rows.where((r) {
+      final t = r.entry.type;
+      switch (_libFilter) {
+        case _LibFilter.movies:
+          if (t != 'movie' && t != 'adult') return false;
+        case _LibFilter.series:
+          if (t != 'series') return false;
+        case _LibFilter.all:
+          break;
+      }
+      switch (_sort) {
+        case _Sort.movies:
+          if (t != 'movie' && t != 'adult') return false;
+        case _Sort.series:
+          if (t != 'series') return false;
+        case _Sort.recent:
+        case _Sort.az:
+          break;
+      }
+      if (query.isNotEmpty && !'${r.entry.title} ${r.entry.subtitle}'.toLowerCase().contains(query)) return false;
+      return true;
+    }).toList();
+    if (_sort == _Sort.az) {
+      list.sort((a, b) => a.entry.title.toLowerCase().compareTo(b.entry.title.toLowerCase()));
+    } else {
+      list.sort((a, b) => b.entry.savedAt.compareTo(a.entry.savedAt));
+    }
+    if (list.isEmpty) {
+      final filtered = _libFilter != _LibFilter.all || _sort == _Sort.movies || _sort == _Sort.series || query.isNotEmpty;
+      return [
+        EmptyState(
+          message: filtered
+              ? 'No saved titles match the current filter.'
+              : 'Your Library is empty.\nTap Add to Library on any movie or series to keep it here.',
+          icon: Icons.bookmark_border,
+        ),
+      ];
+    }
+    return [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+        child: Wrap(spacing: Space.xs, runSpacing: Space.xs, children: [
+          ChoiceChip(label: Text('All ${rows.length}'), selected: _libFilter == _LibFilter.all, onSelected: (_) => setState(() => _libFilter = _LibFilter.all)),
+          ChoiceChip(label: const Text('Movies'), selected: _libFilter == _LibFilter.movies, onSelected: (_) => setState(() => _libFilter = _LibFilter.movies)),
+          ChoiceChip(label: const Text('Series'), selected: _libFilter == _LibFilter.series, onSelected: (_) => setState(() => _libFilter = _LibFilter.series)),
+        ]),
+      ),
+      for (final r in list) _savedCard(app, r.entry, watchlist: r.inLib, alsoLiked: r.liked),
+    ];
   }
 
   // ------------------------------------------------------------ YouTube / Adult
@@ -501,20 +764,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
             emptyMessage: 'Watch later and liked videos live here',
             children: [
               _playlistTile(Icons.watch_later_outlined, 'Watch later', app.watchlist.length, () => _openSavedList('Watch later', (a) => a.watchlist, onRemove: app.removeFromWatchlist)),
-              _playlistTile(Icons.favorite_border, 'Liked videos', app.likedEntries.length, () => _openSavedList('Liked videos', (a) => a.likedEntries, onRemove: (id) => app.toggleLiked(id))),
+              _playlistTile(Icons.favorite_border, 'Liked videos', app.likedEntries.length, () => _openSavedList('Liked videos', (a) => a.likedEntries, onRemove: (id) => app.toggleLiked(id, type: 'youtube'))),
               for (final name in playlists)
                 _playlistTile(Icons.playlist_play, name, app.collectionEntries(name).length,
-                    () => _openSavedList(name, (a) => a.collectionEntries(name), onRemove: (id) => app.removeFromCollection(name, id))),
+                    () => Navigator.push(context, MaterialPageRoute(builder: (_) => CollectionScreen(name: name, itemLabel: spec.shortsContext == null ? 'videos' : 'videos')))),
               _newPlaylistTile(app),
             ],
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Column(children: [
-              _countRow(Icons.watch_later_outlined, 'Watch later', app.watchlist.length, () => _openSavedList('Watch later', (a) => a.watchlist, onRemove: app.removeFromWatchlist)),
-              _countRow(Icons.favorite_border, 'Liked videos', app.likedEntries.length,
-                  () => _openSavedList('Liked videos', (a) => a.likedEntries, onRemove: (id) => app.toggleLiked(id))),
-            ]),
           ),
         ],
       ),
@@ -648,14 +903,71 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 ]),
               ]),
             ),
+            IconButton(
+              tooltip: 'More',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.more_vert, size: 18, color: AppColors.muted),
+              onPressed: () => _continueMenu(app, e),
+            ),
           ]),
         ),
       ),
     );
   }
 
-  Widget _savedCard(AppState app, SavedEntry e, {required bool watchlist}) {
+  Future<void> _continueMenu(AppState app, WatchEntry e) async {
+    await showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          leading: const Icon(Icons.delete_outline),
+          title: const Text('Remove from Continue watching'),
+          onTap: () async {
+            Navigator.pop(sheetCtx);
+            await app.removeProgress(e.id, type: e.type);
+            if (mounted) showUndoMessage(context, 'Removed from Continue watching.', () => app.restoreProgress([e]));
+          },
+        ),
+        ListTile(
+          leading: const Icon(Icons.check_circle_outline),
+          title: const Text('Mark as finished'),
+          onTap: () async {
+            Navigator.pop(sheetCtx);
+            await app.markWatched(e.toMedia());
+            if (mounted) showUndoMessage(context, 'Marked as finished.', () => app.restoreProgress([e]));
+          },
+        ),
+        ListTile(
+          leading: Icon(app.inWatchlist(e.id, type: e.type) ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined),
+          title: Text(app.inWatchlist(e.id, type: e.type) ? 'Remove from Library' : 'Add to Library'),
+          onTap: () {
+            Navigator.pop(sheetCtx);
+            toggleLibraryEntry(context, SavedEntry(id: e.id, title: e.title, poster: e.poster, type: e.type, subtitle: e.subtitle, channelName: e.channelName, channelId: e.channelId, savedAt: e.updatedAt, source: e.source, streamUrl: e.streamUrl));
+          },
+        ),
+      ]),
+    );
+  }
+
+  Widget _savedCard(AppState app, SavedEntry e, {required bool watchlist, bool alsoLiked = false}) {
     final blur = _blurOn;
+    final inLib = app.inWatchlist(e.id, type: e.type);
+    final liked = app.isLiked(e.id, type: e.type);
+    final entry = SavedEntry.fromMedia(e.toMedia());
+    Future<void> remove() async {
+      if (inLib) {
+        await app.removeFromWatchlist(e.id, type: e.type);
+        if (mounted) showUndoMessage(context, 'Removed from Library.', () => app.addToWatchlist(entry));
+      }
+      if (liked && (!inLib || alsoLiked && !watchlist)) {
+        // Only reached for liked-only rows; a row that is both stays in
+        // Library when the swipe is meant to remove the saved entry.
+      }
+    }
+    Future<void> removeLiked() async {
+      await app.setLiked(e.id, false, type: e.type);
+      if (mounted) showUndoMessage(context, 'Removed from Liked.', () => app.setLiked(e.id, true, entry: entry, type: e.type));
+    }
     return Dismissible(
       key: ValueKey('saved-${watchlist ? 'w' : 'l'}-${e.id}'),
       background: Container(
@@ -666,7 +978,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
         child: const Icon(Icons.delete_outline),
       ),
       direction: DismissDirection.endToStart,
-      onDismissed: (_) => watchlist ? app.removeFromWatchlist(e.id) : app.toggleLiked(e.id),
+      confirmDismiss: (_) async {
+        await (watchlist ? remove() : removeLiked());
+        return false;
+      },
       child: PressableScale(
         onTap: () {
           if (e.toMedia().isMovieLike) {
@@ -688,12 +1003,92 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 Text(e.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, height: 1.2)),
                 const SizedBox(height: 3),
                 Text([e.subtitle, e.typeLabel].where((x) => x.isNotEmpty).join('  •  '), maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 10.5, color: AppColors.muted)),
+                if (inLib || liked) ...[
+                  const SizedBox(height: 5),
+                  Wrap(spacing: 6, runSpacing: 4, children: [
+                    if (inLib)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(color: AppColors.accent.withValues(alpha: .16), borderRadius: BorderRadius.circular(99)),
+                        child: const Text('In Library', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700, color: AppColors.accent)),
+                      ),
+                    if (liked)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(color: AppColors.surface2, borderRadius: BorderRadius.circular(99)),
+                        child: const Row(mainAxisSize: MainAxisSize.min, children: [
+                          Icon(Icons.favorite, size: 10, color: AppColors.accent),
+                          SizedBox(width: 3),
+                          Text('Liked', style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w700)),
+                        ]),
+                      ),
+                  ]),
+                ],
               ]),
             ),
-            const Icon(Icons.chevron_right, color: AppColors.muted, size: 20),
+            IconButton(
+              tooltip: 'More',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(Icons.more_vert, size: 18, color: AppColors.muted),
+              onPressed: () => _savedMenu(app, e, inLib, liked),
+            ),
           ]),
         ),
       ),
+    );
+  }
+
+  Future<void> _savedMenu(AppState app, SavedEntry e, bool inLib, bool liked) async {
+    await showAppSheet<void>(
+      context,
+      builder: (sheetCtx) => Column(mainAxisSize: MainAxisSize.min, children: [
+        if (inLib)
+          ListTile(
+            leading: const Icon(Icons.bookmark_remove_outlined),
+            title: const Text('Remove from Library'),
+            onTap: () async {
+              Navigator.pop(sheetCtx);
+              await app.removeFromWatchlist(e.id, type: e.type);
+              if (mounted) showUndoMessage(context, 'Removed from Library.', () => app.addToWatchlist(e));
+            },
+          ),
+        if (liked)
+          ListTile(
+            leading: const Icon(Icons.favorite_border),
+            title: const Text('Unlike'),
+            onTap: () async {
+              Navigator.pop(sheetCtx);
+              await app.setLiked(e.id, false, type: e.type);
+              if (mounted) showUndoMessage(context, 'Removed from Liked.', () => app.setLiked(e.id, true, entry: e, type: e.type));
+            },
+          ),
+        if (!inLib)
+          ListTile(
+            leading: const Icon(Icons.bookmark_add_outlined),
+            title: const Text('Add to Library'),
+            onTap: () {
+              Navigator.pop(sheetCtx);
+              toggleLibraryEntry(context, e);
+            },
+          ),
+        if (!liked)
+          ListTile(
+            leading: const Icon(Icons.favorite_border),
+            title: const Text('Like'),
+            onTap: () async {
+              Navigator.pop(sheetCtx);
+              await toggleLikedEntry(context, e);
+            },
+          ),
+        ListTile(
+          leading: const Icon(Icons.playlist_add),
+          title: const Text('Add to collection…'),
+          onTap: () {
+            Navigator.pop(sheetCtx);
+            showAddToCollectionSheet(context, e);
+          },
+        ),
+      ]),
     );
   }
 
@@ -709,7 +1104,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
         child: const Icon(Icons.delete_outline),
       ),
       direction: DismissDirection.endToStart,
-      onDismissed: (_) => app.removeHistory(h.id),
+      confirmDismiss: (_) async {
+        await app.removeHistory(h.id);
+        if (mounted) showUndoMessage(context, 'Removed from history.', () => app.restoreHistory([h]));
+        return false;
+      },
       child: PressableScale(
         onTap: () => _openHistory(h, all),
         onLongPress: () => showMediaActions(context, h.toMedia(), source: 'history'),
@@ -832,24 +1231,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
-  Widget _countRow(IconData icon, String label, int count, VoidCallback onTap) {
-    return ListTile(
-      contentPadding: EdgeInsets.zero,
-      leading: Icon(icon),
-      title: Text(label, style: const TextStyle(fontWeight: FontWeight.w600)),
-      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-          decoration: BoxDecoration(color: AppColors.surface2, borderRadius: BorderRadius.circular(99)),
-          child: Text('$count', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
-        ),
-        const SizedBox(width: 6),
-        const Icon(Icons.chevron_right, color: AppColors.muted),
-      ]),
-      onTap: onTap,
-    );
-  }
-
   // ------------------------------------------------------------ sorting
 
   List<WatchEntry> _sortProgress(List<WatchEntry> input) {
@@ -918,6 +1299,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
         _Sort.az => 'A-Z',
         _Sort.movies => 'Movies',
         _Sort.series => 'Series',
+      };
+
+  String _libFilterLabel(_LibFilter f) => switch (f) {
+        _LibFilter.all => 'All types',
+        _LibFilter.movies => 'Movies',
+        _LibFilter.series => 'Series',
       };
 
   String _ago(int millis) {
@@ -1157,7 +1544,11 @@ class _FullHistoryScreenState extends State<_FullHistoryScreen> {
             padding: const EdgeInsets.only(right: 20),
             child: const Icon(Icons.delete_outline),
           ),
-          onDismissed: (_) => app.removeHistory(h.id),
+          confirmDismiss: (_) async {
+            await app.removeHistory(h.id);
+            if (mounted) showUndoMessage(context, 'Removed from history.', () => app.restoreHistory([h]));
+            return false;
+          },
           child: _HistoryVideoRow(entry: h, blur: _blurOn, onTap: () => _open(app, h), onMenu: () => _itemMenu(app, h), onLongPress: () => showMediaActions(context, h.toMedia(), source: 'history')),
         ),
       if (shorts.isNotEmpty)

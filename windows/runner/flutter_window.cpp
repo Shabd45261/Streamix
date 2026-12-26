@@ -10,6 +10,31 @@
 
 namespace {
 
+std::string ExtractRepoLink(const wchar_t* command_line) {
+  if (command_line == nullptr) return std::string();
+  const std::wstring cmd(command_line);
+  const std::wstring marker = L"cloudstreamrepo://";
+  const size_t start = cmd.find(marker);
+  if (start == std::wstring::npos) return std::string();
+  size_t end = start;
+  while (end < cmd.size()) {
+    const wchar_t c = cmd[end];
+    if (c == L' ' || c == L'\t' || c == L'"' || c == L'\'') break;
+    ++end;
+  }
+  const std::wstring link = cmd.substr(start, end - start);
+  if (link.empty()) return std::string();
+  const int size = WideCharToMultiByte(CP_UTF8, 0, link.c_str(),
+                                       static_cast<int>(link.size()), nullptr,
+                                       0, nullptr, nullptr);
+  if (size <= 0) return std::string();
+  std::string utf8(static_cast<size_t>(size), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, link.c_str(),
+                      static_cast<int>(link.size()), utf8.data(), size,
+                      nullptr, nullptr);
+  return utf8;
+}
+
 bool ReadBoolArgument(const flutter::EncodableValue* arguments,
                       const char* key,
                       bool fallback) {
@@ -49,6 +74,9 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  launch_link_ = ExtractRepoLink(GetCommandLineW());
+  launch_link_taken_ = launch_link_.empty();
 
   window_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
@@ -94,6 +122,10 @@ void FlutterWindow::HandleWindowMethod(
     result->Success(flutter::EncodableValue(is_full_screen_));
   } else if (method == "isFullScreen") {
     result->Success(flutter::EncodableValue(is_full_screen_));
+  } else if (method == "takeLaunchLink") {
+    const std::string link = launch_link_taken_ ? std::string() : launch_link_;
+    launch_link_taken_ = true;
+    result->Success(flutter::EncodableValue(link));
   } else {
     result->NotImplemented();
   }

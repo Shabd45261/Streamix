@@ -15,6 +15,10 @@ class MiniPlayerBar extends StatelessWidget {
     final session = context.watch<PlayerSession>();
     if (!session.minimized || session.item == null)
       return const SizedBox.shrink();
+    // Hide while another full page (Watch page, Detail, Player) is on top of
+    // the shell, so an inline player never appears together with this bar.
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) return const SizedBox.shrink();
     final item = session.item!;
     final calm = MotionScope.calmOf(context);
     // The bar mounts only while minimized, so this tween plays every time it

@@ -3,6 +3,7 @@ import 'dart:convert';
 import '../app_version.dart';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -15,6 +16,7 @@ import '../design/typography.dart';
 import '../design/ui_settings.dart';
 import '../profiles/profile_scope.dart';
 import '../services/cloudstream_index.dart';
+import '../services/diagnostics.dart';
 import '../services/extension_manager.dart';
 import '../services/provider_registry.dart';
 import '../services/update_service.dart';
@@ -710,18 +712,55 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   final _manager = ExtensionManager.instance;
   final _repoField = TextEditingController();
   bool _busy = false;
+  String? _pending;
   List<IndexedRepo> _index = const [];
   bool _indexLoading = false;
+  int? _cacheBytes;
+  bool _clearingCache = false;
 
   @override
   void initState() {
     super.initState();
     _manager.load();
+    _refreshCache();
     // Make sure already-installed, enabled extensions are actually running so
     // the "Runtime providers" card below reflects the live state (and picks up
     // installs done while Settings was open).
     ProviderRegistry.instance.ensureLoaded().catchError((Object _) {});
     _loadIndex();
+  }
+
+  Future<void> _refreshCache() async {
+    final bytes = await _manager.runtimeCacheBytes();
+    if (mounted) setState(() => _cacheBytes = bytes);
+  }
+
+  Future<void> _clearCache() async {
+    if (_clearingCache) return;
+    setState(() => _clearingCache = true);
+    try {
+      final freed = await _manager.clearRuntimeCache();
+      if (!mounted) return;
+      setState(() {
+        _clearingCache = false;
+        _cacheBytes = 0;
+      });
+      showAppMessage(
+        context,
+        freed == 0 ? 'Runtime cache was already empty.' : 'Cleared ${_formatBytes(freed)} of runtime cache.',
+        tone: AppMessageTone.success,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _clearingCache = false);
+      showAppMessage(context, 'Could not clear the runtime cache: $e', tone: AppMessageTone.error);
+    }
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
   Future<void> _loadIndex() async {
@@ -781,15 +820,34 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   }
 
   Future<void> _install(ExtensionPlugin plugin) async {
-    setState(() => _busy = true);
+    if (_pending != null) return;
+    setState(() {
+      _busy = true;
+      _pending = 'install:${plugin.internalName}';
+    });
     final ok = await _manager.install(plugin);
     if (!mounted) return;
-    setState(() => _busy = false);
+    setState(() {
+      _busy = false;
+      _pending = null;
+    });
+    final notice = _manager.notice;
+    final text = ok
+        ? '${plugin.name} downloaded.${notice != null ? ' $notice' : ''}'
+        : (_manager.error ?? 'Download failed.');
     showAppMessage(
       context,
-      ok ? '${plugin.name} downloaded.' : (_manager.error ?? 'Download failed.'),
-      tone: ok ? AppMessageTone.success : AppMessageTone.error,
+      text,
+      tone: ok ? (notice == null ? AppMessageTone.success : AppMessageTone.neutral) : AppMessageTone.error,
     );
+  }
+
+  Future<void> _toggleEnabled(InstalledExtension ext, bool value) async {
+    try {
+      await _manager.setEnabled(ext.internalName, value);
+    } catch (e) {
+      if (mounted) showAppMessage(context, 'Could not update ${ext.name}: $e', tone: AppMessageTone.error);
+    }
   }
 
   /// Removes a repository together with its downloaded extensions, exactly
@@ -812,7 +870,15 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
     );
     if (confirmed != true) return;
     if (_filterRepo == repo.url) _filterRepo = null;
-    await _manager.removeRepo(repo.url);
+    if (mounted) setState(() => _busy = true);
+    try {
+      await _manager.removeRepo(repo.url);
+      if (mounted) showAppMessage(context, 'Repository removed.', tone: AppMessageTone.success);
+    } catch (e) {
+      if (mounted) showAppMessage(context, 'Could not remove repository: $e', tone: AppMessageTone.error);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _updateAll() async {
@@ -831,8 +897,11 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
     final uri = Uri.tryParse(url);
     if (uri == null) return;
     try {
-      await launchUrl(uri, mode: LaunchMode.externalApplication);
-    } catch (_) {}
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!ok && mounted) showAppMessage(context, 'Could not open the link.', tone: AppMessageTone.error);
+    } catch (e) {
+      if (mounted) showAppMessage(context, 'Could not open the link: $e', tone: AppMessageTone.error);
+    }
   }
 
   void _showPluginDetails(ExtensionPlugin plugin) {
@@ -884,6 +953,20 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                     icon: const Icon(Icons.open_in_new_rounded, size: 16),
                     label: const Text('Source'),
                   ),
+                if (plugin.status != 1 || plugin.apiVersion > 1) ...[
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      [
+                        if (plugin.status == 0) 'Marked down',
+                        if (plugin.status == 2) 'Marked slow',
+                        if (plugin.status == 3) 'Beta',
+                        if (plugin.apiVersion > 1) 'API v${plugin.apiVersion}',
+                      ].join(' · '),
+                      style: note.copyWith(color: scheme.error),
+                    ),
+                  ),
+                ],
                 const Spacer(),
                 if (installed.internalName.isNotEmpty)
                   FilledButton.tonalIcon(
@@ -917,7 +1000,8 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final note = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
-    final showNsfw = ProfileScope.of(context).contentSource == ContentSource.adult;
+    final spec = ProfileScope.of(context);
+    final showNsfw = spec.contentSource == ContentSource.adult;
     final indexed = _index.where((r) => !r.nsfw || showNsfw).toList();
     final filter = _filterRepo;
     final available = filter == null ? _manager.available : _manager.available.where((p) => p.repoUrl == filter).toList();
@@ -930,7 +1014,7 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
       }
     }
     return AnimatedBuilder(
-      animation: _manager,
+      animation: Listenable.merge([_manager, ProviderRegistry.instance]),
       builder: (context, _) => Column(children: [
         _SectionCard(
           title: 'Community repositories',
@@ -1086,11 +1170,21 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
                         overflow: TextOverflow.ellipsis,
                         style: note,
                       ),
-                      trailing: _manager.hasUpdate(plugin)
-                          ? FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Update'))
-                          : _manager.isInstalled(plugin)
-                              ? const Icon(Icons.check_circle_outline)
-                              : FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Install')),
+                      trailing: _pending == 'install:${plugin.internalName}'
+                          ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                          : !plugin.working
+                              ? Tooltip(
+                                  message: 'This repository marks the extension as unavailable',
+                                  child: FilledButton.tonal(
+                                    onPressed: _busy ? null : () => _install(plugin),
+                                    child: const Text('Install anyway'),
+                                  ),
+                                )
+                              : _manager.hasUpdate(plugin)
+                                  ? FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Update'))
+                                  : _manager.isInstalled(plugin)
+                                      ? const Icon(Icons.check_circle_outline)
+                                      : FilledButton.tonal(onPressed: _busy ? null : () => _install(plugin), child: const Text('Install')),
                     );
                   },
                 ),
@@ -1103,20 +1197,46 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
             if (_manager.installed.isEmpty)
               Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: Text('Nothing installed yet.', style: note)),
             for (final ext in _manager.installed)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.extension_rounded),
-                title: Text(ext.name, style: const TextStyle(fontSize: 14)),
-                subtitle: Text('v${ext.version}${ext.authors.isNotEmpty ? ' · ${ext.authors.join(', ')}' : ''}', style: note),
-                trailing: Row(mainAxisSize: MainAxisSize.min, children: [
-                  Switch(value: ext.enabled, onChanged: (v) => _manager.setEnabled(ext.internalName, v)),
-                  IconButton(
-                    tooltip: 'Remove',
-                    icon: const Icon(Icons.delete_outline_rounded),
-                    onPressed: () => _confirmUninstall(context, _manager, ext.internalName, ext.name),
+              Builder(builder: (context) {
+                final registry = ProviderRegistry.instance;
+                final supportedRuntime = registry.extensionsSupported;
+                final loaded = registry.isPathLoaded(ext.path);
+                final loading = registry.isPathLoading(ext.path) || (ext.enabled && registry.isLoading && !loaded);
+                final error = registry.errorForPath(ext.path);
+                final status = !ext.enabled
+                    ? 'Disabled'
+                    : !supportedRuntime
+                        ? 'Not runnable on this platform'
+                        : loaded
+                            ? 'Loaded'
+                            : error != null
+                                ? 'Error: $error'
+                                : loading
+                                    ? 'Loading…'
+                                    : 'Not loaded';
+                final color = error != null && ext.enabled ? scheme.error : null;
+                return ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: loading
+                      ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2))
+                      : Icon(error != null && ext.enabled ? Icons.error_outline_rounded : Icons.extension_rounded, color: color),
+                  title: Text(ext.name, style: const TextStyle(fontSize: 14)),
+                  subtitle: Text(
+                    'v${ext.version}${ext.authors.isNotEmpty ? ' · ${ext.authors.join(', ')}' : ''} · $status',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: note.copyWith(color: color),
                   ),
-                ]),
-              ),
+                  trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Switch(value: ext.enabled, onChanged: _pending != null ? null : (v) => _toggleEnabled(ext, v)),
+                    IconButton(
+                      tooltip: 'Remove',
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      onPressed: _busy ? null : () => _confirmUninstall(context, _manager, ext.internalName, ext.name),
+                    ),
+                  ]),
+                );
+              }),
           ]),
         ),
         _SectionCard(
@@ -1125,13 +1245,41 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
             animation: ProviderRegistry.instance,
             builder: (context, _) {
               final registry = ProviderRegistry.instance;
-              if (!registry.isAndroidRuntime) {
+              if (!registry.extensionsSupported) {
                 return Text('CloudStream extensions are not supported on this platform.', style: note);
               }
-              final errors = registry.pluginErrors.values.toList();
+              final errors = [
+                if (registry.runtimeError != null) registry.runtimeError!,
+                ...registry.pluginErrors.values,
+              ];
+              final options = registry.optionsFor(spec.id);
+              final activeId = registry.activeProvider(spec.id)?.apiName ?? '';
               return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 if (registry.isLoading)
                   const Padding(padding: EdgeInsets.symmetric(vertical: 8), child: LinearProgressIndicator()),
+                if (options.length > 1) ...[
+                  Text('Active provider for ${spec.displayName}', style: note.copyWith(fontWeight: FontWeight.w700)),
+                  const SizedBox(height: 4),
+                  DropdownButton<String>(
+                    key: const ValueKey('settings-active-provider'),
+                    isExpanded: true,
+                    value: activeId,
+                    items: [
+                      for (final option in options)
+                        DropdownMenuItem(
+                          value: option.id,
+                          child: Text(
+                            option.isExtension ? option.name : '${option.name} (built-in)',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13.5),
+                          ),
+                        ),
+                    ],
+                    onChanged: (value) => registry.setActive(spec.id, value == null || value.isEmpty ? null : value),
+                  ),
+                  const SizedBox(height: 4),
+                ],
                 if (registry.extensions.isEmpty && !registry.isLoading)
                   Text(
                     'No provider loaded. Install an extension above and keep it enabled; it loads automatically.',
@@ -1181,6 +1329,27 @@ class _ExtensionsSectionState extends State<_ExtensionsSection> {
           ),
         ),
         _SectionCard(
+          title: 'Runtime cache',
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(
+              _cacheBytes == null
+                  ? 'Measuring the temporary extension cache…'
+                  : 'Temporary unpacked extension files: ${_formatBytes(_cacheBytes!)}. '
+                      'Clearing this keeps your installed extensions; they are unpacked again next time they load.',
+              style: note.copyWith(height: 1.4),
+            ),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              key: const ValueKey('settings-clear-runtime-cache'),
+              onPressed: _clearingCache || _cacheBytes == null ? null : _clearCache,
+              icon: _clearingCache
+                  ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.cleaning_services_outlined, size: 16),
+              label: Text(_clearingCache ? 'Clearing…' : 'Clear extension runtime cache'),
+            ),
+          ]),
+        ),
+        _SectionCard(
           title: 'How this works',
           child: Text(
             'Repositories and downloaded extensions are stored on this device. On Android and Windows, enabled extensions are loaded by the Streamix runtime and their providers can be selected from the button on the Home screen.',
@@ -1201,6 +1370,27 @@ class _AboutSection extends StatefulWidget {
 
 class _AboutSectionState extends State<_AboutSection> {
   bool _checkingUpdate = false;
+  bool _exportingDiagnostics = false;
+
+  Future<void> _exportDiagnostics() async {
+    if (_exportingDiagnostics) return;
+    setState(() => _exportingDiagnostics = true);
+    try {
+      final file = await Diagnostics.instance.exportReport();
+      await Clipboard.setData(ClipboardData(text: await Diagnostics.instance.buildReport()));
+      if (!mounted) return;
+      showAppMessage(
+        context,
+        'Diagnostics copied to the clipboard and saved to ${file.path}',
+        tone: AppMessageTone.success,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      showAppMessage(context, 'Could not export diagnostics: $e', tone: AppMessageTone.error);
+    } finally {
+      if (mounted) setState(() => _exportingDiagnostics = false);
+    }
+  }
 
   Future<void> _checkForUpdates() async {
     if (_checkingUpdate) return;
@@ -1230,6 +1420,16 @@ class _AboutSectionState extends State<_AboutSection> {
           title: const Text('Check for updates', style: TextStyle(fontSize: 14)),
           subtitle: Text('Current version $kAppVersion', style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
           onTap: _checkingUpdate ? null : _checkForUpdates,
+        ),
+        ListTile(
+          key: const ValueKey('settings-export-diagnostics'),
+          contentPadding: EdgeInsets.zero,
+          leading: _exportingDiagnostics
+              ? const SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.bug_report_outlined),
+          title: const Text('Export diagnostics', style: TextStyle(fontSize: 14)),
+          subtitle: Text('Saves a log report to Documents/Streamix and copies it to the clipboard', style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+          onTap: _exportingDiagnostics ? null : _exportDiagnostics,
         ),
         const Divider(height: Space.xl),
         _KeyValue('Movies & Series', 'Castle / Plavio'),

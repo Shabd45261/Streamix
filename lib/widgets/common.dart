@@ -601,20 +601,24 @@ class _HeroCardState extends State<_HeroCard> {
               FilledButton.icon(
                 style: FilledButton.styleFrom(backgroundColor: playBackground, foregroundColor: playForeground, visualDensity: VisualDensity.compact),
                 onPressed: widget.onPlay,
-                icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w700)),
+                icon: Icon(isYt ? Icons.smart_display_outlined : Icons.play_arrow_rounded, size: 18),
+                label: Text(isYt ? 'Watch' : 'Play', style: const TextStyle(fontWeight: FontWeight.w700)),
               ),
-              const SizedBox(width: 8),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  foregroundColor: Colors.white,
-                  side: BorderSide(color: (tint ?? Colors.white).withValues(alpha: .4)),
+              // YouTube items open the Watch page either way, so a second
+              // "Details" button would just do the same thing twice.
+              if (!isYt) ...[
+                const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    foregroundColor: Colors.white,
+                    side: BorderSide(color: (tint ?? Colors.white).withValues(alpha: .4)),
+                  ),
+                  onPressed: widget.onTap,
+                  icon: const Icon(Icons.info_outline, size: 15),
+                  label: const Text('Details'),
                 ),
-                onPressed: widget.onTap,
-                icon: const Icon(Icons.info_outline, size: 15),
-                label: const Text('Details'),
-              ),
+              ],
             ]),
           ]),
         ),

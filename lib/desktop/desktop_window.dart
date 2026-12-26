@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../services/provider_registry.dart';
+
 /// Desktop window policy.
 ///
 /// One window for every desktop size: the app adapts through [WindowClass],
@@ -193,6 +195,11 @@ class _WindowBounds extends WindowListener {
     if (_closing) return;
     _closing = true;
     await DesktopWindow.save();
+    // Stop the desktop extension host JVM explicitly instead of relying on
+    // stdin closing when the process dies.
+    try {
+      await ProviderRegistry.instance.shutdown();
+    } catch (_) {}
     try {
       await windowManager.setPreventClose(false);
     } catch (_) {}

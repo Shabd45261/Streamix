@@ -184,7 +184,16 @@ class StreamOption {
   final String label;
   final int quality;
   final Map<String, String> headers;
-  const StreamOption({required this.url, required this.label, this.quality = 0, this.headers = const {}});
+
+  /// Subtitle tracks the provider returned with this stream.
+  final List<SubtitleOption> subtitles;
+  const StreamOption({
+    required this.url,
+    required this.label,
+    this.quality = 0,
+    this.headers = const {},
+    this.subtitles = const [],
+  });
 }
 
 class SubtitleOption {

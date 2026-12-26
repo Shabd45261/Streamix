@@ -12,7 +12,11 @@ class StreamPickerSheet extends StatefulWidget {
   final List<StreamOption>? direct;
   final void Function(StreamOption option, List<StreamOption> all) onPick;
   final bool allowSkip;
-  const StreamPickerSheet({super.key, required this.title, this.loader, this.direct, required this.onPick, this.allowSkip = false});
+
+  /// Extra context shown when the loader returns an empty list (for example
+  /// "Provider X returned no playable sources.").
+  final String? Function()? emptyReason;
+  const StreamPickerSheet({super.key, required this.title, this.loader, this.direct, required this.onPick, this.allowSkip = false, this.emptyReason});
 
   @override
   State<StreamPickerSheet> createState() => _StreamPickerSheetState();
@@ -23,8 +27,15 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
   final Map<String, bool?> status = {};
   bool loading = true;
   bool failed = false;
+  String? _error;
   bool _picked = false;
   bool _picking = false;
+
+  static String _describe(Object e) {
+    var raw = e.toString().replaceFirst(RegExp(r'^(Bad state|Exception|StateError):\s*'), '').trim();
+    if (raw.isEmpty) raw = 'Unknown error';
+    return raw.length > 200 ? '${raw.substring(0, 200)}…' : raw;
+  }
 
   @override
   void initState() {
@@ -44,15 +55,17 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
         streams = list;
         loading = false;
         failed = false;
+        _error = null;
       });
       for (final s in list) {
         _probe(s);
       }
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
       setState(() {
         loading = false;
         failed = true;
+        _error = _describe(e);
       });
     } finally {
       _picking = false;
@@ -130,14 +143,18 @@ class _StreamPickerSheetState extends State<StreamPickerSheet> {
                 child: Column(mainAxisSize: MainAxisSize.min, children: [
                   Text(
                     failed
-                        ? 'Could not load streams. Check your connection and try again.'
-                        : 'No streams found for this title right now.',
+                        ? 'Could not load streams${_error != null ? ': $_error' : '. Check your connection and try again.'}'
+                        : (widget.emptyReason?.call() ?? 'No streams found for this title right now.'),
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: AppColors.muted),
                   ),
                   const SizedBox(height: 10),
                   OutlinedButton.icon(onPressed: () {
-                    setState(() => loading = true);
+                    setState(() {
+                      loading = true;
+                      failed = false;
+                      _error = null;
+                    });
                     _load();
                   }, icon: const Icon(Icons.refresh, size: 16), label: const Text('Retry')),
                 ]),

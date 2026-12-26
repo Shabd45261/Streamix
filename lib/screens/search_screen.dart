@@ -33,6 +33,13 @@ class _SearchScreenState extends State<SearchScreen> {
   List<MediaItem> _media = [];
   List<ShortItem> _shorts = [];
   List<MediaItem> _channels = [];
+  String _query = '';
+  String? _failure;
+  String? _notice;
+  ExtensionProvider? _extension;
+  bool _hasMore = false;
+  bool _loadingMore = false;
+  int _page = 0;
 
   @override
   void dispose() {
@@ -51,26 +58,46 @@ class _SearchScreenState extends State<SearchScreen> {
     setState(() {
       _loading = true;
       _searched = true;
+      _query = query;
+      _failure = null;
+      _notice = null;
+      _hasMore = false;
+      _loadingMore = false;
+      _page = 0;
     });
     final spec = ProfileScope.specOf(context);
     List<MediaItem> media = [];
     List<ShortItem> shorts = [];
     List<MediaItem> channels = [];
     String? failure;
+    String? notice;
+    ExtensionProvider? extension;
+    var hasMore = false;
     try {
       final registry = ProviderRegistry.instance;
-      ExtensionProvider? extension;
       try {
         await registry.ensureLoaded();
         extension = registry.activeProvider(spec.id);
       } catch (_) {
         extension = null;
       }
+      var extensionOk = false;
       if (extension != null) {
-        media = await registry.search(extension, query);
+        final page = await registry.searchPage(extension, query);
+        media = page.items;
+        hasMore = page.hasNext;
+        extensionOk = media.isNotEmpty;
+        if (!extensionOk) {
+          final detail = registry.lastError;
+          final builtIn = ProviderRegistry.defaultName(spec.id);
+          notice = detail != null && detail.isNotEmpty
+              ? '${extension.apiName} could not search: $detail Showing $builtIn results.'
+              : 'Nothing found on ${extension.apiName}. Showing $builtIn results.';
+        }
       }
       // Empty extension results keep the profile's own search working.
-      if (extension == null || media.isEmpty) {
+      if (!extensionOk) {
+        hasMore = false;
         switch (spec.contentSource) {
           case ContentSource.catalog:
             media = await CastleService.search(query);
@@ -108,7 +135,7 @@ class _SearchScreenState extends State<SearchScreen> {
         }
       }
     } catch (e) {
-      failure = '$e';
+      failure = ProviderRegistry.describeError(e);
       debugPrint('[search] "$query" failed: $e');
     }
     // A newer search superseded this one: drop the stale response.
@@ -120,14 +147,43 @@ class _SearchScreenState extends State<SearchScreen> {
         _channels = channels;
         _media = media.where((m) => seenM.add(m.id)).toList();
         _shorts = shorts.where((s) => seenS.add(s.id)).toList();
+        _failure = null;
+        _notice = notice;
+        _extension = extension;
+        _hasMore = hasMore;
+        _page = 1;
+      } else {
+        _channels = [];
+        _media = [];
+        _shorts = [];
+        _failure = failure;
+        _notice = null;
+        _hasMore = false;
+        _extension = null;
       }
       _loading = false;
     });
-    if (failure != null) {
-      ScaffoldMessenger.maybeOf(context)
-        ?..hideCurrentSnackBar()
-        ..showSnackBar(const SnackBar(content: Text('Search failed. Check your connection and try again.')));
-    }
+  }
+
+  /// Asks the active extension provider for the next page of results.
+  Future<void> _loadMore() async {
+    final ext = _extension;
+    if (ext == null || _loadingMore || !_hasMore) return;
+    final serial = _searchSerial;
+    setState(() => _loadingMore = true);
+    final page = await ProviderRegistry.instance.searchPage(ext, _query, page: _page + 1);
+    if (!mounted || serial != _searchSerial) return;
+    final seen = {for (final m in _media) m.id};
+    final fresh = page.items.where((m) => seen.add(m.id)).toList();
+    setState(() {
+      _loadingMore = false;
+      _page += 1;
+      _hasMore = page.hasNext && fresh.isNotEmpty;
+      _media = [..._media, ...fresh];
+      if (fresh.isEmpty) {
+        _notice = ProviderRegistry.instance.lastError ?? 'No more results from ${ext.apiName}.';
+      }
+    });
   }
 
   void _open(MediaItem m) {
@@ -261,87 +317,133 @@ class _SearchScreenState extends State<SearchScreen> {
         ] else if (_loading)
           const SkeletonHome()
         else ...[
-          if (_channels.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            const SectionTitle('Channels'),
-            for (final c in _channels.take(8))
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: Avatar(url: c.channelAvatar, name: c.channelName.isNotEmpty ? c.channelName : c.title, radius: 22),
-                title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: Text(c.subtitle.isNotEmpty ? c.subtitle : (spec.contentSource == ContentSource.youtube ? 'YouTube channel' : 'Creator'), style: const TextStyle(color: AppColors.muted, fontSize: 12)),
-                trailing: const Icon(Icons.chevron_right, color: AppColors.muted),
-                onTap: () => _openChannelItem(c),
+          if (_failure != null)
+            EmptyState(
+              message: 'Search failed: $_failure',
+              icon: Icons.cloud_off_rounded,
+              onRetry: () => _search(_query),
+            )
+          else ...[
+            if (_notice != null && (_media.isNotEmpty || _shorts.isNotEmpty || _channels.isNotEmpty))
+              Padding(
+                padding: const EdgeInsets.only(top: 10, bottom: 2),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(top: 2),
+                      child: Icon(Icons.info_outline_rounded, size: 15, color: AppColors.muted),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _notice!,
+                        style: const TextStyle(color: AppColors.muted, fontSize: 12, height: 1.35),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-          ],
-          if (_media.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            if (spec.contentSource != ContentSource.youtube)
-              for (final m in _media)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: _CompactResult(item: m, onTap: () => _open(m), onLongPress: () => showMediaActions(context, m, source: 'search')),
-                )
-            else if (wide)
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2,
-                  mainAxisExtent: 300,
-                  mainAxisSpacing: 14,
-                  crossAxisSpacing: 14,
-                ),
-                itemCount: _media.length,
-                itemBuilder: (_, i) {
-                  final m = _media[i];
-                  return VideoCard(
-                    item: m,
-                    width: double.infinity,
-                    onTap: () => _open(m),
-                    onChannelTap: m.channelId.isNotEmpty ? () => _openChannel(m) : null,
-                    onLongPress: () => showMediaActions(context, m, source: 'search'),
-                  );
-                },
-              )
-            else
-              for (final m in _media)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 14),
-                  child: VideoCard(
-                    item: m,
-                    width: double.infinity,
-                    onTap: () => _open(m),
-                    onChannelTap: m.channelId.isNotEmpty ? () => _openChannel(m) : null,
-                    onLongPress: () => showMediaActions(context, m, source: 'search'),
+              if (_channels.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                const SectionTitle('Channels'),
+                for (final c in _channels.take(8))
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: Avatar(url: c.channelAvatar, name: c.channelName.isNotEmpty ? c.channelName : c.title, radius: 22),
+                    title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+                    subtitle: Text(c.subtitle.isNotEmpty ? c.subtitle : (spec.contentSource == ContentSource.youtube ? 'YouTube channel' : 'Creator'), style: const TextStyle(color: AppColors.muted, fontSize: 12)),
+                    trailing: const Icon(Icons.chevron_right, color: AppColors.muted),
+                    onTap: () => _openChannelItem(c),
                   ),
-                ),
-          ],
-          if (_shorts.isNotEmpty) ...[
-            const SizedBox(height: 16),
-            const SectionTitle('Shorts'),
-            GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: wide ? 6 : 3, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
-              itemCount: _shorts.length,
-              itemBuilder: (_, i) => ShortCard(
-                item: _shorts[i],
-                width: 200,
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => ShortsScreen(
-                      contextType: spec.shortsContext ?? 'youtube',
-                      seedItems: _shorts,
-                      initialIndex: i,
+              ],
+              if (_media.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                if (spec.contentSource != ContentSource.youtube)
+                  for (final m in _media)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: _CompactResult(item: m, onTap: () => _open(m), onLongPress: () => showMediaActions(context, m, source: 'search')),
+                    )
+                else if (wide)
+                  GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 2,
+                      mainAxisExtent: 300,
+                      mainAxisSpacing: 14,
+                      crossAxisSpacing: 14,
+                    ),
+                    itemCount: _media.length,
+                    itemBuilder: (_, i) {
+                      final m = _media[i];
+                      return VideoCard(
+                        item: m,
+                        width: double.infinity,
+                        onTap: () => _open(m),
+                        onChannelTap: m.channelId.isNotEmpty ? () => _openChannel(m) : null,
+                        onLongPress: () => showMediaActions(context, m, source: 'search'),
+                      );
+                    },
+                  )
+                else
+                  for (final m in _media)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 14),
+                      child: VideoCard(
+                        item: m,
+                        width: double.infinity,
+                        onTap: () => _open(m),
+                        onChannelTap: m.channelId.isNotEmpty ? () => _openChannel(m) : null,
+                        onLongPress: () => showMediaActions(context, m, source: 'search'),
+                      ),
+                    ),
+              ],
+              if (_shorts.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                const SectionTitle('Shorts'),
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: wide ? 6 : 3, childAspectRatio: 9 / 14, mainAxisSpacing: 8, crossAxisSpacing: 8),
+                  itemCount: _shorts.length,
+                  itemBuilder: (_, i) => ShortCard(
+                    item: _shorts[i],
+                    width: 200,
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => ShortsScreen(
+                          contextType: spec.shortsContext ?? 'youtube',
+                          seedItems: _shorts,
+                          initialIndex: i,
+                        ),
+                      ),
                     ),
                   ),
                 ),
+              ],
+            if (_hasMore || _loadingMore)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 14, bottom: 6),
+                  child: OutlinedButton.icon(
+                    onPressed: _loadingMore ? null : _loadMore,
+                    icon: _loadingMore
+                        ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.expand_more_rounded, size: 18),
+                    label: Text(_loadingMore ? 'Loading more…' : 'Load more'),
+                  ),
+                ),
               ),
-            ),
+            if (_media.isEmpty && _shorts.isEmpty && _channels.isEmpty)
+              EmptyState(
+                message: _notice ?? 'No results found.',
+                icon: _notice != null ? Icons.info_outline_rounded : Icons.search_off_rounded,
+                onRetry: _notice != null ? null : () => _search(_query),
+              ),
           ],
-          if (_media.isEmpty && _shorts.isEmpty) const EmptyState(message: 'No results found.', icon: Icons.search_off_rounded),
         ],
       ],
         ),

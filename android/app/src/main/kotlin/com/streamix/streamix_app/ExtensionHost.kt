@@ -344,7 +344,7 @@ class ExtensionHost(private val context: Context) {
         "url" to item.url,
         "apiName" to item.apiName,
         "type" to item.type?.name,
-        "posterUrl" to item.posterUrl,
+        "posterUrl" to (item.posterUrl ?: item.posterHeaders?.get("posterUrl")),
         "posterHeaders" to item.posterHeaders,
         "id" to item.id,
         "quality" to item.quality?.name,
@@ -392,6 +392,10 @@ class ExtensionHost(private val context: Context) {
             "logoUrl" to response.logoUrl,
             "contentRating" to response.contentRating,
             "uniqueUrl" to response.uniqueUrl,
+            "trailerId" to response.trailers?.firstOrNull()?.extractorUrl,
+            "actors" to (response.actors ?: emptyList()).map { data ->
+                mapOf("name" to data.actor?.name, "image" to data.actor?.image)
+            },
             "episodes" to episodes,
         )
     }

@@ -9,6 +9,7 @@ import '../services/provider_registry.dart';
 import '../services/youtube.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import '../widgets/library_button.dart';
 import '../widgets/stream_picker.dart';
 import 'player_screen.dart';
 
@@ -22,6 +23,7 @@ class DetailScreen extends StatefulWidget {
 class _DetailScreenState extends State<DetailScreen> {
   late MediaItem item;
   bool loading = true;
+  String? _loadError;
   bool _togglingLibrary = false;
   bool _playBusy = false;
   bool _trailerBusy = false;
@@ -36,29 +38,68 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   Future<void> _load() async {
-    final extension = ProviderRegistry.instance.providerFromSource(item.source);
+    if (mounted) {
+      setState(() {
+        loading = true;
+        _loadError = null;
+      });
+    }
+    final registry = ProviderRegistry.instance;
+    final extension = registry.providerFromSource(item.source);
+    if (item.source.startsWith('ext:') && extension == null) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        _loadError = 'The extension "${item.source.substring(4)}" is not loaded. Enable or reinstall it in Settings > Extensions.';
+      });
+      return;
+    }
     if (extension != null) {
-      final detailed = await ProviderRegistry.instance.load(extension, item.id);
+      try {
+        final detailed = await registry.load(extension, item.id);
+        if (!mounted) return;
+        setState(() {
+          if (detailed != null) {
+            item = detailed;
+            _loadError = null;
+          } else {
+            _loadError = registry.lastError ?? '${extension.apiName} could not load this title.';
+          }
+          recommended = [];
+          final seasons = item.episodes.map((e) => e.season).toSet().toList()..sort();
+          _season = seasons.isEmpty ? null : seasons.first;
+          loading = false;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _loadError = ProviderRegistry.describeError(e);
+          loading = false;
+        });
+      }
+      return;
+    }
+    try {
+      final detailed = await CastleService.details(item);
+      List<MediaItem> recs = const [];
+      try {
+        recs = await CastleService.catalog(item.type == 'series' ? 'series/trending-series' : 'movie/trending-movies');
+      } catch (_) {}
       if (!mounted) return;
       setState(() {
         if (detailed != null) item = detailed;
-        recommended = [];
+        recommended = recs.where((r) => r.id != item.id).take(20).toList();
         final seasons = item.episodes.map((e) => e.season).toSet().toList()..sort();
         _season = seasons.isEmpty ? null : seasons.first;
         loading = false;
       });
-      return;
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = ProviderRegistry.describeError(e);
+        loading = false;
+      });
     }
-    final detailed = await CastleService.details(item);
-    final recs = await CastleService.catalog(item.type == 'series' ? 'series/trending-series' : 'movie/trending-movies');
-    if (!mounted) return;
-    setState(() {
-      if (detailed != null) item = detailed;
-      recommended = recs.where((r) => r.id != item.id).take(20).toList();
-      final seasons = item.episodes.map((e) => e.season).toSet().toList()..sort();
-      _season = seasons.isEmpty ? null : seasons.first;
-      loading = false;
-    });
   }
 
   String get _runtime {
@@ -116,6 +157,13 @@ class _DetailScreenState extends State<DetailScreen> {
           loader: () => extension != null
               ? ProviderRegistry.instance.loadLinks(extension, media.id, chosen?.data ?? media.streamUrl)
               : CastleService.streams(media, episode: chosen),
+          emptyReason: () {
+            final last = ProviderRegistry.instance.lastError;
+            if (extension != null && last != null && last.isNotEmpty) return last;
+            return chosen != null || media.type != 'series'
+                ? 'No streams found for this title right now.'
+                : 'No streams found for this episode right now.';
+          },
           onPick: (option, all) {
             final nav = Navigator.of(context);
             Navigator.pop(sheetCtx);
@@ -145,18 +193,9 @@ class _DetailScreenState extends State<DetailScreen> {
   /// immediate feedback; the button shows a spinner while the write is saved.
   Future<void> _toggleLibrary() async {
     if (_togglingLibrary) return;
-    final app = context.read<AppState>();
-    final wasSaved = app.inWatchlist(item.id);
     setState(() => _togglingLibrary = true);
     try {
-      await app.toggleWatchlist(SavedEntry.fromMedia(item));
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(
-          content: Text(wasSaved ? 'Removed from Library.' : 'Added to Library.'),
-          duration: const Duration(seconds: 2),
-        ));
+      await toggleLibraryEntry(context, SavedEntry.fromMedia(item));
     } finally {
       if (mounted) setState(() => _togglingLibrary = false);
     }
@@ -194,7 +233,7 @@ class _DetailScreenState extends State<DetailScreen> {
     final episodes = _season == null ? item.episodes : item.episodes.where((e) => e.season == _season).toList();
     return Scaffold(
       body: Builder(builder: (context) {
-        final inLibrary = context.watch<AppState>().inWatchlist(item.id);
+        final inLibrary = context.watch<AppState>().inWatchlist(item.id, type: item.type);
         final glassButton = OutlinedButton.styleFrom(
           foregroundColor: Colors.white,
           side: BorderSide(color: Colors.white.withValues(alpha: .45)),
@@ -284,6 +323,31 @@ class _DetailScreenState extends State<DetailScreen> {
                 loading ? 'Loading...' : (item.description.isEmpty ? 'No description available.' : item.description),
                 style: const TextStyle(color: AppColors.muted, height: 1.5, fontSize: 13.5),
               ),
+              if (_loadError != null) ...[
+                const SizedBox(height: 12),
+                Container(
+                  key: const ValueKey('detail-load-error'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(color: AppColors.surface, borderRadius: BorderRadius.circular(14)),
+                  child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const Icon(Icons.error_outline_rounded, size: 18, color: AppColors.accent),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        const Text('Could not load the full details', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),
+                        const SizedBox(height: 3),
+                        Text(_loadError!, style: const TextStyle(color: AppColors.muted, fontSize: 12, height: 1.35)),
+                        const SizedBox(height: 6),
+                        OutlinedButton.icon(
+                          onPressed: _load,
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: const Text('Retry'),
+                        ),
+                      ]),
+                    ),
+                  ]),
+                ),
+              ],
               if (item.cast.isNotEmpty) ...[
                 const SizedBox(height: 14),
                 const Text('Cast', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13)),

@@ -17,6 +17,23 @@ class MainActivity : FlutterActivity() {
     private var pipAspect: Rational = Rational(16, 9)
     private var channel: MethodChannel? = null
     private var extensionHost: ExtensionHost? = null
+    private val pendingRepoLinks = mutableListOf<String>()
+
+    private fun captureRepoLink(intent: android.content.Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme == "cloudstreamrepo") {
+            val link = data.toString()
+            synchronized(pendingRepoLinks) {
+                if (!pendingRepoLinks.contains(link)) pendingRepoLinks.add(link)
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureRepoLink(intent)
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -107,6 +124,21 @@ class MainActivity : FlutterActivity() {
             }
         }
         registerExtensionChannel(flutterEngine)
+        captureRepoLink(intent)
+        val deepLinks = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "streamix/deeplinks")
+        deepLinks.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "takePending" -> {
+                    val links = synchronized(pendingRepoLinks) {
+                        val copy = pendingRepoLinks.toList()
+                        pendingRepoLinks.clear()
+                        copy
+                    }
+                    result.success(links)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     /// CloudStream extensions run in-process through ExtensionHost; this

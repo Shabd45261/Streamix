@@ -1,5 +1,7 @@
 # Streamix
 
+Current release: **v1.1.3** (build `1.1.3+288`). See `RELEASE_NOTES.md`.
+
 Streamix is a media app for movies, series, YouTube, and adult videos/shorts on **Android** and **Windows PC**. It uses a three-profile model so each kind of content has its own home feed, search history, library, watch progress, and recommendations.
 
 ## Profiles
@@ -78,7 +80,7 @@ jlink --add-modules java.base,java.logging,java.xml,java.naming,java.sql,java.de
 cd ..
 ```
 
-Then build, bundle `exthost\` and zip the runnable folder:
+`tool\build_exthost.ps1` runs `gradlew.bat fatJar` and, when missing, creates the trimmed Java 17 runtime with `jlink`. Then build, bundle `exthost\` and zip the runnable folder (or run `tool\release.ps1` for the full analyze/test/host/Windows/installer/APK pipeline):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1

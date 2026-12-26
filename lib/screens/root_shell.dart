@@ -1,5 +1,7 @@
 import 'dart:ui' as ui;
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -11,6 +13,8 @@ import '../design/window_class.dart';
 import '../desktop/desktop_window.dart';
 import '../player_session.dart';
 import '../profiles/profile_scope.dart';
+import '../services/deep_links.dart';
+import '../services/extension_manager.dart';
 import '../services/fikfap.dart';
 import '../services/system_privacy.dart';
 import '../services/youtube.dart';
@@ -46,7 +50,7 @@ class RootShell extends StatefulWidget {
   State<RootShell> createState() => _RootShellState();
 }
 
-class _RootShellState extends State<RootShell> {
+class _RootShellState extends State<RootShell> with WidgetsBindingObserver {
   /// The whole body (header + pager + dock) so a profile switch can snapshot
   /// it; also gives the reveal its coordinate space.
   final _contentKey = GlobalKey();
@@ -68,8 +72,11 @@ class _RootShellState extends State<RootShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) UpdateService.checkAndPrompt(context);
+      if (!mounted) return;
+      UpdateService.checkAndPrompt(context);
+      unawaited(_checkRepoLinks());
     });
   }
 
@@ -95,8 +102,52 @@ class _RootShellState extends State<RootShell> {
     }
   }
 
+  bool _checkingLinks = false;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_checkRepoLinks());
+  }
+
+  /// Offers to add repositories passed to the app through a
+  /// `cloudstreamrepo://` link (Android VIEW intent / Windows launch arg).
+  Future<void> _checkRepoLinks() async {
+    if (_checkingLinks) return;
+    _checkingLinks = true;
+    try {
+      final links = await DeepLinks.takePending();
+      for (final link in links) {
+        if (!mounted) return;
+        final url = ExtensionManager.instance.resolve(link);
+        if (!url.startsWith('http')) continue;
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('Add CloudStream repository?'),
+            content: Text('Streamix received a repository link:\n\n$url'),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Add repository')),
+            ],
+          ),
+        );
+        if (ok != true) continue;
+        final manager = ExtensionManager.instance;
+        final added = await manager.addRepo(url);
+        if (!mounted) return;
+        final text = added ? 'Repository added.' : (manager.error ?? 'Could not add repository.');
+        ScaffoldMessenger.maybeOf(context)
+          ?..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(text)));
+      }
+    } finally {
+      _checkingLinks = false;
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     SystemPrivacy.setSecure(false);
     final frame = _oldFrame;
     if (frame != null) {
@@ -169,7 +220,16 @@ class _RootShellState extends State<RootShell> {
     });
   }
 
-  void _goToSearch() => _goToNav(_spec.indexOf(NavDestination.search));
+  void _goToSearch() {
+    final index = _spec.indexOf(NavDestination.search);
+    if (index >= 0) {
+      _goToNav(index);
+      return;
+    }
+    // A profile without a Search tab still gets search instead of silently
+    // landing on Home.
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => const SearchScreen()));
+  }
 
   void _goToShorts() {
     final index = _spec.indexOf(NavDestination.shorts);
@@ -196,11 +256,23 @@ class _RootShellState extends State<RootShell> {
     final spec = _spec;
     switch (id) {
       case 'search':
-        _goToNav(spec.indexOf(NavDestination.search));
+        final i = spec.indexOf(NavDestination.search);
+        if (i >= 0) _goToNav(i);
       case 'history':
-        _goToNav(spec.indexOf(NavDestination.library));
+        final i = spec.indexOf(NavDestination.library);
+        if (i >= 0) {
+          // The header history button should land on History, not whatever
+          // section the Library tab happened to be left on.
+          setState(() => _visited.add(NavDestination.library));
+          LibraryScreen.openHistory.value = true;
+          _goToNav(i);
+        }
+      default:
+        break;
     }
   }
+
+  bool _miniVisible = false;
 
   bool _onScroll(ScrollNotification notification) {
     if (notification.metrics.axis != Axis.vertical) return false;
@@ -213,6 +285,7 @@ class _RootShellState extends State<RootShell> {
         NavDestination.home => HomeScreen(
           key: ValueKey('home-${spec.id.name}'),
           onOpenShorts: _goToShorts,
+          liftProviderButton: _miniVisible,
         ),
         NavDestination.shorts => ShortsScreen(
           key: ValueKey('shorts-${spec.id.name}'),
@@ -235,6 +308,15 @@ class _RootShellState extends State<RootShell> {
     final items = navItemsForSpec(spec);
     final index = _page.clamp(0, items.length - 1).toInt();
     final immersive = spec.tabs[index] == NavDestination.shorts;
+    // Only Subscribe to the one bit the provider pill needs, so playback
+    // ticks do not rebuild the whole shell.
+    final miniVisible = context.select<PlayerSession, bool>((s) => s.minimized && s.item != null && _spec.tabs[index] != NavDestination.shorts);
+    if (miniVisible != _miniVisible) {
+      _miniVisible = miniVisible;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() {});
+      });
+    }
     final wide = WindowClass.ofWidth(MediaQuery.sizeOf(context).width).wide;
     final railExtended =
         WindowClass.ofWidth(MediaQuery.sizeOf(context).width) ==

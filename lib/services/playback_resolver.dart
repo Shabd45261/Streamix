@@ -17,6 +17,13 @@ Future<List<StreamOption>> resolveStreams(MediaItem item, {EpisodeItem? episode}
     final data = episode?.data.isNotEmpty == true ? episode!.data : item.streamUrl;
     return ProviderRegistry.instance.loadLinks(extension, item.id, data);
   }
+  if (item.source.startsWith('ext:')) {
+    // Do not silently fall through to the built-in scrapers: an extension
+    // title has no meaning there, and a vague "no source" hides the cause.
+    throw StateError(
+      'The extension "${item.source.substring(4)}" is not loaded. Enable or reinstall it in Settings > Extensions.',
+    );
+  }
   if (item.isMovieLike) return CastleService.streams(item, episode: episode);
   if (item.type == 'adult') {
     if (item.streamUrl.isNotEmpty) {

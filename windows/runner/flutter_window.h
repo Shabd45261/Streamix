@@ -2,6 +2,8 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+
+#include <string>
 #include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
@@ -43,6 +45,8 @@ class FlutterWindow : public Win32Window {
       window_channel_;
 
   bool is_full_screen_ = false;
+  std::string launch_link_;
+  bool launch_link_taken_ = true;
   WINDOWPLACEMENT windowed_placement_{};
   LONG_PTR windowed_style_ = 0;
   LONG_PTR windowed_ex_style_ = 0;

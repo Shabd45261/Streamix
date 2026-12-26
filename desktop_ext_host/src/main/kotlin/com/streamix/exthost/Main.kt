@@ -178,6 +178,34 @@ class ExtensionHost(private val workRoot: File) {
             val pluginClass = loader.loadClass(pluginClassName)
             val plugin = pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
             plugin.filename = source.absolutePath
+            val requiresResources = manifest.optBoolean("requiresResources", false)
+            if (plugin is Plugin && requiresResources) {
+                // Extract the package's resource files so AssetManager.open /
+                // Resources.getString can serve them (same contract as the
+                // Android host attaching the APK's asset path).
+                val resDir = File(dir, "resources")
+                try {
+                    if (resDir.exists()) resDir.deleteRecursively()
+                    resDir.mkdirs()
+                    ZipFile(source).use { zip ->
+                        for (entry in zip.entries()) {
+                            val name = entry.name
+                            if (entry.isDirectory || name == "classes.dex" || name == "manifest.json" || name == "classes.jar") continue
+                            val clean = name.replace('\\', '/').trimStart('/')
+                            if (clean.isEmpty() || clean.contains("..")) continue
+                            val target = File(resDir, clean)
+                            target.parentFile?.mkdirs()
+                            zip.getInputStream(entry).use { input ->
+                                target.outputStream().use { output -> input.copyTo(output) }
+                            }
+                        }
+                    }
+                    context.useResourceDir(resDir)
+                    plugin.resources = context.resources
+                } catch (t: Throwable) {
+                    log("Could not attach resources for ${source.name}: ${t.message}")
+                }
+            }
             if (plugin is Plugin) {
                 plugin.load(context)
             } else {

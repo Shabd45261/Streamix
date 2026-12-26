@@ -56,6 +56,21 @@ class DesktopExtensionBridge implements ExtensionBridge {
   final List<String> _stderrTail = [];
   final List<VoidCallback> _exitListeners = [];
   bool _disposed = false;
+  String _lastJar = '';
+  String _lastJava = '';
+  String _protocolVersion = '';
+
+  /// Human-readable runtime details for the diagnostics export.
+  String get diagnostics {
+    final tail = _stderrTail.isEmpty ? '(no runtime log yet)' : _stderrTail.join('\n');
+    return 'jar: ${_lastJar.isEmpty ? '(not started)' : _lastJar}\n'
+        'java: ${_lastJava.isEmpty ? '(not started)' : _lastJava}\n'
+        'protocol: ${_protocolVersion.isEmpty ? '(unknown)' : _protocolVersion}\n'
+        'runtime log tail:\n$tail';
+  }
+
+  /// Last lines the child JVM wrote to stderr (for the diagnostics export).
+  List<String> get stderrTail => List.unmodifiable(_stderrTail);
 
   /// Called whenever the child JVM exits unexpectedly (crash, OOM kill, …).
   /// The registry uses this to drop its stale "loaded" bookkeeping and reload.
@@ -64,23 +79,35 @@ class DesktopExtensionBridge implements ExtensionBridge {
   /// Where the jar ships in the release folder: next to `streamix.exe` in an
   /// `exthost` subfolder. During development the Gradle build output is used
   /// as a fallback so `flutter run -d windows` works without a copy step.
-  static Future<String?> locateJar() async {
-    final override = Platform.environment['STREAMIX_EXTHOST_JAR'];
-    if (override != null && override.isNotEmpty && File(override).existsSync()) {
-      return override;
-    }
+  /// Candidate jar paths in priority order. Exposed for tests.
+  @visibleForTesting
+  static List<String> jarCandidates({
+    String? exeDir,
+    String? cwd,
+    Map<String, String>? env,
+  }) {
     final sep = Platform.pathSeparator;
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final candidates = <String>[
-      '$exeDir${sep}exthost$sep$jarName',
-      '$exeDir$sep$jarName',
-      '${Directory.current.path}${sep}exthost${sep}$jarName',
-      '${Directory.current.path}${sep}desktop_ext_host${sep}build${sep}dist${sep}$jarName',
+    final environment = env ?? Platform.environment;
+    final exe = exeDir ?? File(Platform.resolvedExecutable).parent.path;
+    final current = cwd ?? Directory.current.path;
+    return <String>[
+      if (environment['STREAMIX_EXTHOST_JAR'] case final v? when v.isNotEmpty) v,
+      '$exe${sep}exthost$sep$jarName',
+      '$exe$sep$jarName',
+      '$current${sep}exthost${sep}$jarName',
+      '$current${sep}desktop_ext_host${sep}build${sep}dist${sep}$jarName',
       // `flutter run` puts the built exe under build/windows/x64/runner/Debug
       // or Release; walk up to the project root for the dev output.
-      '${Directory.current.path}${sep}..${sep}desktop_ext_host${sep}build${sep}dist$sep$jarName',
+      '$current$sep..$sep' 'desktop_ext_host${sep}build${sep}dist$sep$jarName',
     ];
-    for (final path in candidates) {
+  }
+
+  static Future<String?> locateJar({
+    @visibleForTesting String? exeDir,
+    @visibleForTesting String? cwd,
+    @visibleForTesting Map<String, String>? env,
+  }) async {
+    for (final path in jarCandidates(exeDir: exeDir, cwd: cwd, env: env)) {
       if (File(path).existsSync()) return File(path).absolute.path;
     }
     return null;
@@ -89,21 +116,39 @@ class DesktopExtensionBridge implements ExtensionBridge {
   /// A bundled `jlink` runtime (shipped under exthost/runtime) always wins so
   /// end users do not need Java installed. JAVA_HOME and PATH are fallbacks
   /// for development machines.
-  static Future<String?> locateJava() async {
+  /// Candidate Java paths in priority order. Exposed for tests.
+  @visibleForTesting
+  static List<String> javaCandidates({
+    String? exeDir,
+    String? cwd,
+    Map<String, String>? env,
+    String? exeName,
+  }) {
     final sep = Platform.pathSeparator;
-    final exeDir = File(Platform.resolvedExecutable).parent.path;
-    final exe = Platform.isWindows ? 'java.exe' : 'java';
-    final candidates = <String>[
-      if (Platform.environment['STREAMIX_JAVA_EXE'] case final v? when v.isNotEmpty) v,
-      '$exeDir${sep}exthost${sep}runtime${sep}bin$sep$exe',
-      '${Directory.current.path}${sep}exthost${sep}runtime${sep}bin${sep}$exe',
-      '${Directory.current.path}${sep}desktop_ext_host${sep}runtime${sep}bin${sep}$exe',
-      if (Platform.environment['JAVA_HOME'] case final home? when home.isNotEmpty)
-        '$home${sep}bin$sep$exe',
+    final environment = env ?? Platform.environment;
+    final exe = exeDir ?? File(Platform.resolvedExecutable).parent.path;
+    final current = cwd ?? Directory.current.path;
+    final java = exeName ?? (Platform.isWindows ? 'java.exe' : 'java');
+    return <String>[
+      if (environment['STREAMIX_JAVA_EXE'] case final v? when v.isNotEmpty) v,
+      '$exe${sep}exthost${sep}runtime${sep}bin$sep$java',
+      '$current${sep}exthost${sep}runtime${sep}bin$sep$java',
+      '$current${sep}desktop_ext_host${sep}runtime${sep}bin$sep$java',
+      if (environment['JAVA_HOME'] case final home? when home.isNotEmpty) '$home${sep}bin$sep$java',
     ];
-    for (final path in candidates) {
+  }
+
+  static Future<String?> locateJava({
+    @visibleForTesting String? exeDir,
+    @visibleForTesting String? cwd,
+    @visibleForTesting Map<String, String>? env,
+    @visibleForTesting String? exeName,
+    @visibleForTesting bool probePath = true,
+  }) async {
+    for (final path in javaCandidates(exeDir: exeDir, cwd: cwd, env: env, exeName: exeName)) {
       if (File(path).existsSync()) return path;
     }
+    if (!probePath) return null;
     // Last resort: `java` from PATH.
     try {
       final probe = await Process.run(
@@ -121,16 +166,46 @@ class DesktopExtensionBridge implements ExtensionBridge {
     return null;
   }
 
-  Future<void> _ensureStarted() {
+  Future<void> _ensureStarted() async {
     if (_disposed) {
-      return Future.error(const ExtensionHostException('Extension runtime was shut down.'));
+      throw const ExtensionHostException('Extension runtime was shut down.');
     }
-    if (_process != null) return Future.value();
+    // Always await an in-flight start: concurrent invoke() calls must not
+    // write to stdin before the JVM has completed the ready handshake.
     final existing = _starting;
-    if (existing != null) return existing;
-    final future = _start().whenComplete(() => _starting = null);
+    if (existing != null) {
+      await existing;
+      return;
+    }
+    if (_process != null) return;
+    final future = _start();
     _starting = future;
-    return future;
+    try {
+      await future;
+    } finally {
+      if (identical(_starting, future)) _starting = null;
+    }
+  }
+
+  /// Writes one request frame and waits for its reply. Used by the startup
+  /// handshake before `_starting` is cleared.
+  Future<dynamic> _request(int id, String method, Map<String, dynamic> args, Duration timeout) async {
+    final process = _process;
+    if (process == null) throw const ExtensionHostException('The extension runtime is not running.');
+    final completer = Completer<dynamic>();
+    _pending[id] = completer;
+    try {
+      process.stdin.writeln(jsonEncode({'id': id, 'method': method, 'params': args}));
+    } catch (e) {
+      _pending.remove(id);
+      throw ExtensionHostException('Could not reach the extension runtime: $e');
+    }
+    try {
+      return await completer.future.timeout(timeout);
+    } on TimeoutException {
+      _pending.remove(id);
+      throw ExtensionHostException('The extension runtime did not answer $method in time.');
+    }
   }
 
   Future<void> _start() async {
@@ -171,6 +246,9 @@ class DesktopExtensionBridge implements ExtensionBridge {
     }
     _process = process;
     _stderrTail.clear();
+    _lastJar = jar;
+    _lastJava = java;
+    _protocolVersion = '';
 
     final ready = Completer<void>();
     process.stdout
@@ -189,8 +267,11 @@ class DesktopExtensionBridge implements ExtensionBridge {
           return;
         }
         if (frame['ready'] == true) {
-          if (!ready.isCompleted) ready.complete();
-          debugPrint('[exthost] runtime ready: ${frame['version']}');
+          if (!ready.isCompleted) {
+            _protocolVersion = (frame['version'] ?? '').toString();
+            ready.complete();
+          }
+          debugPrint('[exthost] runtime ready: $_protocolVersion');
           return;
         }
         final id = frame['id'];
@@ -228,11 +309,25 @@ class DesktopExtensionBridge implements ExtensionBridge {
 
     try {
       await ready.future.timeout(const Duration(seconds: 25));
-    } on TimeoutException {
+      // Validate the host protocol version and confirm the request loop is
+      // alive before any caller writes real work to it.
+      final major = _protocolVersion.split('.').first;
+      if (major.isNotEmpty && major != '1') {
+        throw ExtensionHostException(
+          'The extension runtime speaks an unsupported protocol ($_protocolVersion). '
+          'Reinstall Streamix to update it.',
+        );
+      }
+      final pong = await _request(_nextId++, 'ping', const <String, dynamic>{}, const Duration(seconds: 15));
+      if (pong is! Map || pong['ok'] != true) {
+        throw const ExtensionHostException('The extension runtime failed its startup health check.');
+      }
+    } catch (e) {
       _kill(process);
-      _process = null;
+      if (identical(_process, process)) _process = null;
+      if (e is ExtensionHostException) rethrow;
       throw ExtensionHostException(
-        'The extension runtime did not start in time.${_stderrSummary()}',
+        'The extension runtime did not start (${e is TimeoutException ? 'timed out' : e}).${_stderrSummary()}',
       );
     }
   }
@@ -278,28 +373,12 @@ class DesktopExtensionBridge implements ExtensionBridge {
     if (process == null) {
       throw const ExtensionHostException('The extension runtime is not running.');
     }
-    final id = _nextId++;
-    final completer = Completer<dynamic>();
-    _pending[id] = completer;
-    final frame = jsonEncode({'id': id, 'method': method, 'params': args ?? const <String, dynamic>{}});
-    try {
-      process.stdin.writeln(frame);
-    } catch (e) {
-      _pending.remove(id);
-      throw ExtensionHostException('Could not reach the extension runtime: $e');
-    }
     // The host enforces its own 60-120 s provider timeouts; this only guards
     // against a wedged process.
     final timeout = method == 'loadLinks' || method == 'load' || method == 'getHome' || method == 'search'
         ? const Duration(seconds: 180)
         : const Duration(seconds: 90);
-    final dynamic result;
-    try {
-      result = await completer.future.timeout(timeout);
-    } on TimeoutException {
-      _pending.remove(id);
-      throw ExtensionHostException('The extension runtime did not answer $method in time.');
-    }
+    final dynamic result = await _request(_nextId++, method, args ?? const <String, dynamic>{}, timeout);
     if (result == null) return null;
     if (result is T) return result;
     if (result is Map) return Map<String, dynamic>.from(result) as T;

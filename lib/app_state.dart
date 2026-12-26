@@ -398,7 +398,7 @@ class AppState extends ChangeNotifier {
   final Map<ProfileType, Set<String>> _subscriptions = {};
   final Map<ProfileType, Map<String, List<SavedEntry>>> _collections = {};
 
-  bool historyPaused = false;
+  final Map<ProfileType, bool> _historyPaused = {};
   String _pin = '';
   bool adultUnlocked = false;
 
@@ -418,6 +418,11 @@ class AppState extends ChangeNotifier {
   }
   List<String> get recentSearches => _recent[profile] ?? const [];
   bool get hasPin => _pin.isNotEmpty;
+
+  /// Whether new watch history is being recorded for the active profile.
+  bool get historyPaused => _historyPaused[profile] ?? false;
+
+  bool _pausedFor(ProfileType p) => _historyPaused[p] ?? false;
 
   List<HistoryEntry> _historyFor(ProfileType p) => _history.putIfAbsent(p, () => []);
   Map<String, SavedEntry> _likedFor(ProfileType p) => _liked.putIfAbsent(p, () => {});
@@ -439,7 +444,10 @@ class AppState extends ChangeNotifier {
       hidden[e] = sp.getBool('hide_${e.name}') ?? false;
       _loadProfile(sp, e);
     }
-    historyPaused = sp.getBool('history_paused') ?? false;
+    final legacyPaused = sp.getBool('history_paused') ?? false;
+    for (final e in ProfileType.values) {
+      _historyPaused[e] = sp.getBool('history_paused_${e.name}') ?? legacyPaused;
+    }
     _pin = sp.getString('adult_pin') ?? '';
     _migrateLegacy(sp);
     ready = true;
@@ -642,8 +650,8 @@ class AppState extends ChangeNotifier {
   // ---------------------------------------------------------------- history
 
   Future<void> addHistory(HistoryEntry e, {ProfileType? forProfile}) async {
-    if (historyPaused) return;
     final p = forProfile ?? profile;
+    if (_pausedFor(p)) return;
     final list = _historyFor(p);
     list.removeWhere((h) => h.id == e.id);
     list.insert(0, e);
@@ -668,9 +676,86 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Clears the active profile's history and returns the previous entries so
+  /// the caller can offer Undo via [restoreHistory].
+  Future<List<HistoryEntry>> clearHistoryUndoable() async {
+    final entries = [..._historyFor(profile)];
+    await clearHistory();
+    return entries;
+  }
+
+  Future<void> restoreHistory(List<HistoryEntry> entries) async {
+    if (entries.isEmpty) return;
+    final list = _historyFor(profile);
+    for (final e in entries.reversed) {
+      if (!list.any((x) => x.id == e.id)) list.add(e);
+    }
+    await _saveHistory(profile);
+    notifyListeners();
+  }
+
+  /// Clears only Continue Watching (all watch progress) for the active
+  /// profile and returns a snapshot for Undo.
+  Future<List<WatchEntry>> clearProgressUndoable() async {
+    final entries = _progressFor(profile).values.toList();
+    _progressFor(profile).clear();
+    await _saveProgress(profile);
+    notifyListeners();
+    return entries;
+  }
+
+  Future<void> restoreProgress(List<WatchEntry> entries) async {
+    if (entries.isEmpty) return;
+    final map = _progressFor(profile);
+    for (final e in entries) {
+      map[e.id] = e;
+    }
+    await _saveProgress(profile);
+    notifyListeners();
+  }
+
+  /// Clears the Library (watch later) for the active profile and returns a
+  /// snapshot for Undo.
+  Future<List<SavedEntry>> clearWatchlistUndoable() async {
+    final entries = _watchlistFor(profile).values.toList();
+    _watchlistFor(profile).clear();
+    await _saveWatchlist(profile);
+    notifyListeners();
+    return entries;
+  }
+
+  Future<void> restoreWatchlist(List<SavedEntry> entries) async {
+    if (entries.isEmpty) return;
+    final map = _watchlistFor(profile);
+    for (final e in entries) {
+      map[e.id] = e;
+    }
+    await _saveWatchlist(profile);
+    notifyListeners();
+  }
+
+  /// Clears liked items for the active profile and returns a snapshot for Undo.
+  Future<List<SavedEntry>> clearLikedUndoable() async {
+    final entries = _likedFor(profile).values.toList();
+    _likedFor(profile).clear();
+    await _saveLiked(profile);
+    notifyListeners();
+    return entries;
+  }
+
+  Future<void> restoreLiked(List<SavedEntry> entries) async {
+    if (entries.isEmpty) return;
+    final map = _likedFor(profile);
+    for (final e in entries) {
+      map[e.id] = e;
+    }
+    await _saveLiked(profile);
+    notifyListeners();
+  }
+
   Future<void> setHistoryPaused(bool value) async {
-    historyPaused = value;
-    await _sp?.setBool('history_paused', value);
+    _historyPaused[profile] = value;
+    await _sp?.setBool('history_paused_${profile.name}', value);
     notifyListeners();
   }
 
@@ -682,8 +767,8 @@ class AppState extends ChangeNotifier {
     required Duration duration,
     EpisodeItem? episode,
   }) async {
-    if (historyPaused || duration.inMilliseconds <= 0) return;
     final p = profileForContent(item.type);
+    if (_pausedFor(p) || duration.inMilliseconds <= 0) return;
     EpisodeItem? next;
     if (episode != null && item.episodes.isNotEmpty) {
       final idx = item.episodes.indexWhere((e) => e.season == episode.season && e.episode == episode.episode);
@@ -725,9 +810,10 @@ class AppState extends ChangeNotifier {
 
   WatchEntry? progressFor(String id) => _progressFor(profile)[id];
 
-  Future<void> removeProgress(String id) async {
-    _progressFor(profile).remove(id);
-    await _saveProgress(profile);
+  Future<void> removeProgress(String id, {String? type}) async {
+    final p = type == null || type.isEmpty ? profile : profileForContent(type);
+    _progressFor(p).remove(id);
+    await _saveProgress(p);
     notifyListeners();
   }
 
@@ -761,42 +847,85 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- saved
 
-  Future<void> toggleLiked(String id, {SavedEntry? entry}) async {
-    final map = _likedFor(profile);
+  ProfileType _savedProfile(SavedEntry? entry, {String? type}) {
+    final t = (entry?.type ?? type ?? '').trim();
+    return t.isEmpty ? profile : profileForContent(t);
+  }
+
+  Future<void> toggleLiked(String id, {SavedEntry? entry, String? type}) async {
+    final p = _savedProfile(entry, type: type);
+    final map = _likedFor(p);
     if (map.containsKey(id)) {
       map.remove(id);
     } else {
       map[id] = entry ?? SavedEntry(id: id, title: id, savedAt: DateTime.now().millisecondsSinceEpoch);
     }
-    await _saveLiked(profile);
+    await _saveLiked(p);
     notifyListeners();
   }
 
-  bool isLiked(String id) => _likedFor(profile).containsKey(id);
+  /// Sets the liked state explicitly for the profile that owns [type].
+  Future<void> setLiked(String id, bool liked, {SavedEntry? entry, String? type}) async {
+    final p = _savedProfile(entry, type: type);
+    final map = _likedFor(p);
+    if (liked) {
+      map[id] = entry ?? map[id] ?? SavedEntry(id: id, title: id, savedAt: DateTime.now().millisecondsSinceEpoch);
+    } else {
+      map.remove(id);
+    }
+    await _saveLiked(p);
+    notifyListeners();
+  }
+
+  bool isLiked(String id, {String? type}) {
+    if (type != null && type.isNotEmpty) return _likedFor(profileForContent(type)).containsKey(id);
+    return _likedFor(profile).containsKey(id);
+  }
 
   Future<void> addToWatchlist(SavedEntry entry) async {
-    _watchlistFor(profile)[entry.id] = entry;
-    await _saveWatchlist(profile);
+    final p = _savedProfile(entry);
+    _watchlistFor(p)[entry.id] = entry;
+    await _saveWatchlist(p);
     notifyListeners();
   }
 
-  Future<void> removeFromWatchlist(String id) async {
-    _watchlistFor(profile).remove(id);
-    await _saveWatchlist(profile);
+  Future<void> removeFromWatchlist(String id, {String? type}) async {
+    final p = _savedProfile(null, type: type);
+    _watchlistFor(p).remove(id);
+    await _saveWatchlist(p);
     notifyListeners();
   }
 
-  bool inWatchlist(String id) => _watchlistFor(profile).containsKey(id);
+  bool inWatchlist(String id, {String? type}) {
+    if (type != null && type.isNotEmpty) return _watchlistFor(profileForContent(type)).containsKey(id);
+    return _watchlistFor(profile).containsKey(id);
+  }
 
   Future<void> toggleWatchlist(SavedEntry entry) async {
-    final map = _watchlistFor(profile);
+    final p = _savedProfile(entry);
+    final map = _watchlistFor(p);
     if (map.containsKey(entry.id)) {
       map.remove(entry.id);
     } else {
       map[entry.id] = entry;
     }
-    await _saveWatchlist(profile);
+    await _saveWatchlist(p);
     notifyListeners();
+  }
+
+  /// Sets the Library (watch later) state explicitly for the profile that
+  /// owns [entry.type]. Returns true when the entry was added.
+  Future<bool> setWatchlisted(SavedEntry entry, bool saved) async {
+    final p = _savedProfile(entry);
+    final map = _watchlistFor(p);
+    if (saved) {
+      map[entry.id] = entry;
+    } else {
+      map.remove(entry.id);
+    }
+    await _saveWatchlist(p);
+    notifyListeners();
+    return saved;
   }
 
   // ---------------------------------------------------------------- recent
@@ -829,6 +958,20 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> unhideItem(String id) async {
+    _hiddenItemsFor(profile).remove(id);
+    await _saveHidden(profile);
+    notifyListeners();
+  }
+
+  Future<void> unhideAllItems() async {
+    _hiddenItemsFor(profile).clear();
+    await _saveHidden(profile);
+    notifyListeners();
+  }
+
+  List<String> get hiddenItemIds => (_hiddenItems[profile] ?? const <String>{}).toList();
+
   Future<void> hideChannel(String id) async {
     if (id.isEmpty) return;
     _hiddenChannelsFor(profile).add(id);
@@ -836,9 +979,38 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> unhideChannel(String id) async {
+    if (id.isEmpty) return;
+    _hiddenChannelsFor(profile).remove(id);
+    await _saveHidden(profile);
+    notifyListeners();
+  }
+
+  Future<void> unhideAllChannels() async {
+    _hiddenChannelsFor(profile).clear();
+    await _saveHidden(profile);
+    notifyListeners();
+  }
+
+  List<String> get hiddenChannelIds => (_hiddenChannels[profile] ?? const <String>{}).toList();
+
   // ---------------------------------------------------------------- channels
 
   bool isSubscribed(String channelId) => channelId.isNotEmpty && _subscriptionsFor(profile).contains(channelId);
+
+  List<String> get subscribedChannels => (_subscriptionsFor(profile).toList()..sort());
+
+  Future<void> setSubscribed(String channelId, bool subscribed) async {
+    if (channelId.isEmpty) return;
+    final set = _subscriptionsFor(profile);
+    if (subscribed) {
+      set.add(channelId);
+    } else {
+      set.remove(channelId);
+    }
+    await _saveSubscriptions(profile);
+    notifyListeners();
+  }
 
   Future<void> toggleSubscription(String channelId) async {
     if (channelId.isEmpty) return;
@@ -871,6 +1043,65 @@ class AppState extends ChangeNotifier {
 
   Future<void> removeFromCollection(String name, String id) async {
     _collectionsFor(profile)[name]?.removeWhere((e) => e.id == id);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  bool isInCollection(String name, String id) => collectionEntries(name).any((e) => e.id == id);
+
+  /// Collections that already contain [id], for "In playlists" chips.
+  List<String> collectionsContaining(String id) =>
+      collectionNames.where((n) => collectionEntries(n).any((e) => e.id == id)).toList();
+
+  /// Renames a collection (and moves its entries). Returns false when the
+  /// name is empty or already taken by another collection.
+  Future<bool> renameCollection(String oldName, String newName) async {
+    final clean = newName.trim();
+    if (clean.isEmpty || oldName == clean) return false;
+    final map = _collectionsFor(profile);
+    if (!map.containsKey(oldName) || map.containsKey(clean)) return false;
+    final entries = map.remove(oldName) ?? [];
+    map[clean] = entries;
+    await _saveCollections(profile);
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> deleteCollection(String name) async {
+    _collectionsFor(profile).remove(name);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  /// Moves the entry at [from] to [to] inside a collection (reorder).
+  Future<void> reorderCollectionEntry(String name, int from, int to) async {
+    final list = _collectionsFor(profile)[name];
+    if (list == null || from < 0 || from >= list.length) return;
+    final item = list.removeAt(from);
+    list.insert(to.clamp(0, list.length), item);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  /// Inserts [entry] at [index] (used to undo a removal from a collection).
+  Future<void> addToCollectionAt(String name, SavedEntry entry, int index) async {
+    final list = _collectionsFor(profile).putIfAbsent(name, () => []);
+    list.removeWhere((e) => e.id == entry.id);
+    list.insert(index.clamp(0, list.length), entry);
+    await _saveCollections(profile);
+    notifyListeners();
+  }
+
+  /// Moves the collection at [index] by [delta] (-1 up, +1 down).
+  Future<void> reorderCollection(int index, int delta) async {
+    final map = _collectionsFor(profile);
+    final keys = map.keys.toList();
+    final target = index + delta;
+    if (index < 0 || index >= keys.length || target < 0 || target >= keys.length) return;
+    final moved = keys.removeAt(index);
+    keys.insert(target, moved);
+    final reordered = <String, List<SavedEntry>>{for (final k in keys) k: map[k] ?? []};
+    _collections[profile] = reordered;
     await _saveCollections(profile);
     notifyListeners();
   }
