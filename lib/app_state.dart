@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -409,6 +411,13 @@ class AppState extends ChangeNotifier {
   Set<String> get liked => (_liked[profile] ?? const {}).keys.toSet();
   List<SavedEntry> get likedEntries => (_liked[profile] ?? const {}).values.toList();
   List<SavedEntry> get watchlist => (_watchlist[profile] ?? const {}).values.toList();
+  List<WatchEntry> get continueWatching => progress;
+  Future<void> removeContinueWatching(String id) async {
+    final p = profile;
+    _progressFor(p).remove(id);
+    notifyListeners();
+    await _saveProgress(p);
+  }
   List<WatchEntry> get progress {
     final list = (_progress[profile] ?? const {}).values.toList();
     // Most recently watched first; the map keeps insertion order, which is
@@ -696,6 +705,8 @@ class AppState extends ChangeNotifier {
 
   /// Clears only Continue Watching (all watch progress) for the active
   /// profile and returns a snapshot for Undo.
+  Future<void> clearProgress() async { await clearProgressUndoable(); }
+
   Future<List<WatchEntry>> clearProgressUndoable() async {
     final entries = _progressFor(profile).values.toList();
     _progressFor(profile).clear();
@@ -716,6 +727,8 @@ class AppState extends ChangeNotifier {
 
   /// Clears the Library (watch later) for the active profile and returns a
   /// snapshot for Undo.
+  Future<void> clearWatchlist() async { await clearWatchlistUndoable(); }
+
   Future<List<SavedEntry>> clearWatchlistUndoable() async {
     final entries = _watchlistFor(profile).values.toList();
     _watchlistFor(profile).clear();
@@ -735,6 +748,8 @@ class AppState extends ChangeNotifier {
   }
 
   /// Clears liked items for the active profile and returns a snapshot for Undo.
+  Future<void> clearLiked() async { await clearLikedUndoable(); }
+
   Future<List<SavedEntry>> clearLikedUndoable() async {
     final entries = _likedFor(profile).values.toList();
     _likedFor(profile).clear();
@@ -1108,13 +1123,57 @@ class AppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- privacy
 
+  static const _pinPrefix = 'sha256:';
+
+  static String _hashPin(String pin, String salt) {
+    final digest = sha256.convert(utf8.encode('$salt:$pin'));
+    return '$_pinPrefix$salt:$digest';
+  }
+
+  static String _newSalt() {
+    final r = Random.secure();
+    final bytes = List<int>.generate(16, (_) => r.nextInt(256));
+    return base64Url.encode(bytes);
+  }
+
+  static bool _isHashedPin(String value) => value.startsWith(_pinPrefix);
+
+  Future<void> _persistPin(String value) async {
+    _pin = value;
+    await _sp?.setString('adult_pin', value);
+  }
+
   Future<void> setPin(String pin) async {
-    _pin = pin;
-    await _sp?.setString('adult_pin', pin);
+    await _persistPin(_hashPin(pin, _newSalt()));
     notifyListeners();
   }
 
-  bool verifyPin(String pin) => _pin.isNotEmpty && pin == _pin;
+  Future<void> clearPin() async {
+    _pin = '';
+    await _sp?.remove('adult_pin');
+    adultUnlocked = false;
+    notifyListeners();
+  }
+
+  bool verifyPin(String pin) {
+    if (_pin.isEmpty) return false;
+    if (_isHashedPin(_pin)) {
+      final parts = _pin.split(':');
+      if (parts.length != 3) return false;
+      final salt = parts[1];
+      final expected = _hashPin(pin, salt);
+      final ok = expected == _pin;
+      return ok;
+    }
+    // Legacy plaintext PIN (pre-1.1.4): accept once, then migrate to hash.
+    final ok = pin == _pin;
+    if (ok) {
+      final migrated = _hashPin(pin, _newSalt());
+      _pin = migrated;
+      unawaited(_sp?.setString('adult_pin', migrated) ?? Future<void>.value());
+    }
+    return ok;
+  }
 
   void unlockAdult() {
     adultUnlocked = true;
@@ -1124,6 +1183,124 @@ class AppState extends ChangeNotifier {
   void lockAdult() {
     adultUnlocked = false;
     notifyListeners();
+  }
+
+  /// Exports local user data (no secrets) as a JSON map for backup.
+  Map<String, dynamic> exportUserData() {
+    final prefs = <String, dynamic>{};
+    final keys = _sp?.getKeys() ?? const <String>{};
+    for (final k in keys) {
+      if (k.startsWith('pos_') || k.startsWith('speed_') || k.startsWith('audio_') || k.startsWith('sub_') || k.startsWith('ui_') || k.startsWith('provider_')) {
+        final v = _sp?.get(k);
+        if (v is int || v is double || v is String || v is bool) prefs[k] = v;
+      }
+    }
+    return {
+      'schema': 1,
+      'appVersion': '1.1.3+288',
+      'exportedAt': DateTime.now().toIso8601String(),
+      'profile': profile.name,
+      'playbackPrefs': prefs,
+      'profiles': {
+        for (final p in ProfileType.values)
+          p.name: {
+            'hidden': hidden[p] == true,
+            'historyPaused': _historyPaused[p] == true,
+            'history': (_history[p] ?? const []).map((e) => e.toJson()).toList(),
+            'watchlist': (_watchlist[p] ?? const {}).values.map((e) => e.toJson()).toList(),
+            'liked': (_liked[p] ?? const {}).values.map((e) => e.toJson()).toList(),
+            'progress': (_progress[p] ?? const {}).values.map((e) => e.toJson()).toList(),
+            'recentSearches': _recent[p] ?? const <String>[],
+            'hiddenItems': (_hiddenItems[p] ?? const <String>{}).toList(),
+            'hiddenChannels': (_hiddenChannels[p] ?? const <String>{}).toList(),
+            'subscriptions': (_subscriptions[p] ?? const <String>{}).toList(),
+            'collections': {
+              for (final entry in (_collections[p] ?? const <String, List<SavedEntry>>{}).entries)
+                entry.key: entry.value.map((e) => e.toJson()).toList(),
+            },
+          },
+      },
+    };
+  }
+
+  /// Imports local user data from [data]. Returns a summary message.
+  Future<String> importUserData(Map<String, dynamic> data) async {
+    final profiles = data['profiles'];
+    if (profiles is! Map) throw const FormatException('Backup file is missing profile data.');
+    var imported = 0;
+    for (final p in ProfileType.values) {
+      final raw = profiles[p.name];
+      if (raw is! Map) continue;
+      final map = raw.cast<String, dynamic>();
+      hidden[p] = map['hidden'] == true;
+      _historyPaused[p] = map['historyPaused'] == true;
+      List<T> readList<T>(String key, T Function(dynamic) parse) {
+        final v = map[key];
+        if (v is! List) return <T>[];
+        final out = <T>[];
+        for (final item in v) {
+          try { out.add(parse(item)); } catch (_) {}
+        }
+        return out;
+      }
+      _history[p] = readList('history', (e) => HistoryEntry.fromJson((e as Map).cast<String, dynamic>()));
+      _watchlist[p] = {for (final e in readList('watchlist', (e) => SavedEntry.fromJson((e as Map).cast<String, dynamic>()))) e.id: e};
+      _liked[p] = {for (final e in readList('liked', (e) => SavedEntry.fromJson((e as Map).cast<String, dynamic>()))) e.id: e};
+      _progress[p] = {for (final e in readList('progress', (e) => WatchEntry.fromJson((e as Map).cast<String, dynamic>()))) e.id: e};
+      final recent = map['recentSearches'];
+      _recent[p] = recent is List ? recent.whereType<String>().toList() : <String>[];
+      final hiddenItems = map['hiddenItems'];
+      _hiddenItems[p] = hiddenItems is List ? hiddenItems.whereType<String>().toSet() : <String>{};
+      final hiddenChannels = map['hiddenChannels'];
+      _hiddenChannels[p] = hiddenChannels is List ? hiddenChannels.whereType<String>().toSet() : <String>{};
+      final subs = map['subscriptions'];
+      _subscriptions[p] = subs is List ? subs.whereType<String>().toSet() : <String>{};
+      final cols = map['collections'];
+      final colMap = <String, List<SavedEntry>>{};
+      if (cols is Map) {
+        for (final entry in cols.entries) {
+          final name = entry.key.toString().trim();
+          if (name.isEmpty || entry.value is! List) continue;
+          final items = <SavedEntry>[];
+          for (final item in (entry.value as List)) {
+            try { items.add(SavedEntry.fromJson((item as Map).cast<String, dynamic>())); } catch (_) {}
+          }
+          colMap[name] = items;
+        }
+      }
+      _collections[p] = colMap;
+      await _saveHistory(p);
+      await _saveLiked(p);
+      await _saveWatchlist(p);
+      await _saveProgress(p);
+      await _saveRecent(p);
+      await _saveHidden(p);
+      await _saveSubscriptions(p);
+      await _saveCollections(p);
+      await _sp?.setBool('hide_${p.name}', hidden[p] == true);
+      await _sp?.setBool('history_paused_${p.name}', _historyPaused[p] == true);
+      imported++;
+    }
+    final requested = data['profile'];
+    if (requested is String) {
+      final next = ProfileType.values.where((p) => p.name == requested).firstOrNull;
+      if (next != null) profile = next;
+      await _sp?.setString('profile', profile.name);
+    }
+    final playbackPrefs = data['playbackPrefs'];
+    if (playbackPrefs is Map) {
+      for (final entry in playbackPrefs.entries) {
+        final k = entry.key.toString();
+        if (!(k.startsWith('pos_') || k.startsWith('speed_') || k.startsWith('audio_') || k.startsWith('sub_') || k.startsWith('ui_') || k.startsWith('provider_'))) continue;
+        final v = entry.value;
+        if (v is int) await _sp?.setInt(k, v);
+        else if (v is double) await _sp?.setDouble(k, v);
+        else if (v is String) await _sp?.setString(k, v);
+        else if (v is bool) await _sp?.setBool(k, v);
+      }
+    }
+    notifyListeners();
+    return 'Imported data for $imported profile${imported == 1 ? '' : 's'}.';
   }
 
   Future<void> clearEverything(ProfileType p) async {

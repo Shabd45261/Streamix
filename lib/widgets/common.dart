@@ -184,10 +184,11 @@ class VideoCard extends StatelessWidget {
   final MediaItem item;
   final VoidCallback onTap;
   final VoidCallback? onLongPress;
+  final VoidCallback? onSecondaryTap;
   final VoidCallback? onChannelTap;
   final double width;
   final double? progress;
-  const VideoCard({super.key, required this.item, required this.onTap, this.onLongPress, this.onChannelTap, this.width = 270, this.progress});
+  const VideoCard({super.key, required this.item, required this.onTap, this.onLongPress, this.onSecondaryTap, this.onChannelTap, this.width = 270, this.progress});
   @override
   Widget build(BuildContext context) {
     final poster = item.isMovieLike;
@@ -195,6 +196,7 @@ class VideoCard extends StatelessWidget {
     return PressableScale(
       onTap: onTap,
       onLongPress: onLongPress,
+      onSecondaryTap: onSecondaryTap ?? onLongPress,
       child: SizedBox(
         width: width,
         child: Column(
@@ -286,7 +288,8 @@ class PressableScale extends StatefulWidget {
   final Widget child;
   final VoidCallback? onTap;
   final VoidCallback? onLongPress;
-  const PressableScale({super.key, required this.child, this.onTap, this.onLongPress});
+  final VoidCallback? onSecondaryTap;
+  const PressableScale({super.key, required this.child, this.onTap, this.onLongPress, this.onSecondaryTap});
 
   @override
   State<PressableScale> createState() => _PressableScaleState();
@@ -303,7 +306,7 @@ class _PressableScaleState extends State<PressableScale> {
 
   @override
   Widget build(BuildContext context) {
-    final enabled = widget.onTap != null || widget.onLongPress != null;
+    final enabled = widget.onTap != null || widget.onLongPress != null || widget.onSecondaryTap != null;
     return FocusableActionDetector(
       enabled: enabled,
       shortcuts: const {
@@ -329,6 +332,7 @@ class _PressableScaleState extends State<PressableScale> {
           onTapCancel: () => _setPressed(false),
           onTapUp: (_) => _setPressed(false),
           onTap: widget.onTap,
+          onSecondaryTap: widget.onSecondaryTap ?? widget.onLongPress,
           onLongPress: widget.onLongPress == null
               ? null
               : () {

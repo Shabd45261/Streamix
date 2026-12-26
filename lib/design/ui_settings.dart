@@ -28,6 +28,9 @@ class UiSettings extends ChangeNotifier {
   DockStyle _dockStyle = DockStyle.pill;
   bool _autoplay = true;
   bool _theatre = false;
+  double _defaultSpeed = 1.0;
+  int _seekSeconds = 10;
+  bool _askResume = true;
   List<String> _settingsOrder = const [];
   bool _ready = false;
 
@@ -44,6 +47,16 @@ class UiSettings extends ChangeNotifier {
   /// Theatre mode: the player takes the full width and the secondary column
   /// drops below. Remembered across pages and launches.
   bool get theatre => _theatre;
+
+  /// Default playback speed for new sessions (player may still remember a
+  /// per-title speed).
+  double get defaultSpeed => _defaultSpeed;
+
+  /// Double-tap / small seek step in seconds.
+  int get seekSeconds => _seekSeconds;
+
+  /// Ask before resuming from a saved position.
+  bool get askResume => _askResume;
 
   /// Bento order on the Settings hub, by category id.
   List<String> get settingsOrder => _settingsOrder;
@@ -67,6 +80,9 @@ class UiSettings extends ChangeNotifier {
       _dockStyle = DockStyle.values.firstWhere((v) => v.name == dock, orElse: () => DockStyle.pill);
       _autoplay = sp.getBool('ui_autoplay') ?? true;
       _theatre = sp.getBool('ui_theatre') ?? false;
+      _defaultSpeed = (sp.getDouble('ui_default_speed') ?? 1.0).clamp(0.25, 3.0).toDouble();
+      _seekSeconds = (sp.getInt('ui_seek_seconds') ?? 10).clamp(5, 60);
+      _askResume = sp.getBool('ui_ask_resume') ?? true;
       _settingsOrder = sp.getStringList('ui_settings_order') ?? const [];
     } catch (_) {}
     Haptics.enabled = _haptics;
@@ -144,6 +160,33 @@ class UiSettings extends ChangeNotifier {
     try {
       final sp = await SharedPreferences.getInstance();
       await sp.setBool('ui_theatre', value);
+    } catch (_) {}
+  }
+
+  Future<void> setDefaultSpeed(double value) async {
+    _defaultSpeed = value.clamp(0.25, 3.0).toDouble();
+    notifyListeners();
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setDouble('ui_default_speed', _defaultSpeed);
+    } catch (_) {}
+  }
+
+  Future<void> setSeekSeconds(int value) async {
+    _seekSeconds = value.clamp(5, 60);
+    notifyListeners();
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setInt('ui_seek_seconds', _seekSeconds);
+    } catch (_) {}
+  }
+
+  Future<void> setAskResume(bool value) async {
+    _askResume = value;
+    notifyListeners();
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setBool('ui_ask_resume', value);
     } catch (_) {}
   }
 

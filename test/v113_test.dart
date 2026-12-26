@@ -4,7 +4,10 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:streamix_app/app_state.dart';
 import 'package:streamix_app/app_version.dart';
+import 'package:streamix_app/models.dart';
 import 'package:streamix_app/player_session.dart';
 import 'package:streamix_app/services/diagnostics.dart';
 import 'package:streamix_app/services/extension_bridge.dart';
@@ -156,6 +159,31 @@ void main() {
       final text = nsi.readAsStringSync();
       expect(text, contains('!define VERSION "$kAppVersion"'));
       expect(text, contains('VIProductVersion "$kAppVersion.0"'));
+    });
+  });
+
+  group('AppState backup/import', () {
+    test('exports and restores profile data and playback prefs', () async {
+      SharedPreferences.setMockInitialValues({
+        'pos_movie1': 123000,
+        'ui_default_speed': 1.5,
+        'provider_movies': 'provX',
+      });
+      final app = AppState();
+      await app.init();
+      app.addToWatchlist(SavedEntry(id: 'm1', title: 'Movie 1', type: 'movie', poster: '', subtitle: '', savedAt: DateTime(2026, 1, 1).millisecondsSinceEpoch));
+      final backup = app.exportUserData();
+
+      SharedPreferences.setMockInitialValues({});
+      final restored = AppState();
+      await restored.init();
+      final msg = await restored.importUserData(backup);
+      expect(msg, contains('Imported data'));
+      expect(restored.watchlist.any((e) => e.id == 'm1'), isTrue);
+      final sp = await SharedPreferences.getInstance();
+      expect(sp.getInt('pos_movie1'), 123000);
+      expect(sp.getDouble('ui_default_speed'), 1.5);
+      expect(sp.getString('provider_movies'), 'provX');
     });
   });
 }

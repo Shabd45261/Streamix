@@ -1,6 +1,6 @@
-# Streamix
+﻿# Streamix
 
-Current release: **v1.1.3** (build `1.1.3+288`). See `RELEASE_NOTES.md`.
+Current release: **v1.1.4** (build `1.1.4+289`). See `RELEASE_NOTES.md`.
 
 Streamix is a media app for movies, series, YouTube, and adult videos/shorts on **Android** and **Windows PC**. It uses a three-profile model so each kind of content has its own home feed, search history, library, watch progress, and recommendations.
 
@@ -45,8 +45,8 @@ The Adult profile is private by default: it is locked behind a 4-digit PIN, its 
 - Movie/series detail pages with trailer, cast, recommendations, episode lists and **Add to Library**.
 - Player with loading/retry states while sources resolve, minimize-to-mini-player, resize modes, seek gestures, speed, quality/source switching, audio tracks, subtitles, resume, and PiP (Android).
 - Automatic source failover: if a stream does not start or dies, the player tries the next working source and offers Retry when none are left.
-- **No ads anywhere** — no pre-roll, no VAST/ExoClick, no launch ad.
-- **CloudStream extensions on Android and Windows PC**: Settings → Extensions manages repositories (URL, shortcode or the CloudStream wiki index), downloads, updates, enables or removes `.cs3` packages, and picks the active provider per profile. On Windows the app ships its own JVM extension host (`exthost\streamix-exthost.jar`) with a bundled trimmed Java 17 runtime, so no Java install is required.
+- **No ads anywhere** â€” no pre-roll, no VAST/ExoClick, no launch ad.
+- **CloudStream extensions on Android and Windows PC**: Settings â†’ Extensions manages repositories (URL, shortcode or the CloudStream wiki index), downloads, updates, enables or removes `.cs3` packages, and picks the active provider per profile. On Windows the app ships its own JVM extension host (`exthost\streamix-exthost.jar`) with a bundled trimmed Java 17 runtime, so no Java install is required.
 - Learning feed: on-device ranking from likes, opens, and watch time (stored per profile).
 - Library with Continue Watching, Library (saved), Liked, History, playlists/collections and finished items.
 - Search with query expansion/autocomplete fallbacks, recent searches, and channel results.
@@ -86,7 +86,7 @@ cd ..
 powershell -ExecutionPolicy Bypass -File windows\build_windows.ps1
 ```
 
-`desktop_ext_host` is a standalone Kotlin/JVM Gradle project (`gradlew.bat fatJar` → `build\dist\streamix-exthost.jar`). It loads CloudStream `library` 4.9.1 + `library-jvm` 4.9.1, unpacks `.cs3` files and talks newline-delimited JSON with the Flutter app. The host outputs the jar at `build\dist\streamix-exthost.jar`; `build_windows.ps1` copies it and `desktop_ext_host\runtime\` into `Release\exthost\`.
+`desktop_ext_host` is a standalone Kotlin/JVM Gradle project (`gradlew.bat fatJar` â†’ `build\dist\streamix-exthost.jar`). It loads CloudStream `library` 4.9.1 + `library-jvm` 4.9.1, unpacks `.cs3` files and talks newline-delimited JSON with the Flutter app. The host outputs the jar at `build\dist\streamix-exthost.jar`; `build_windows.ps1` copies it and `desktop_ext_host\runtime\` into `Release\exthost\`.
 
 The executable is `Streamix.exe`, written under `build\windows\x64\runner\Release\`. It must stay next to the `data` folder, DLLs and `exthost` folder, so distribute the whole Release folder, the generated zip, or the NSIS installer (`..\installer\Streamix.nsi`).
 
@@ -126,17 +126,17 @@ On Windows run `StreamixSetup.exe` (installs per-user to `%LOCALAPPDATA%\Streami
 
 ```
 lib/
-├── main.dart              # app entry point
-├── app_state.dart         # profiles, history, library, privacy state
-├── app_version.dart       # single release version constant
-├── models.dart            # shared data models
-├── player_session.dart    # playback session, failover, progress
-├── desktop/               # desktop window/title-bar integration
-├── screens/               # home, shorts, search, library, detail, player, channel, settings
-├── services/              # content providers, extensions, feed learning, fuzzy search, HTTP
-├── watch/                 # watch page + launcher
-├── widgets/               # shared UI, media actions, profile switcher, privacy lock
-└── theme.dart             # Material 3 theme
+â”œâ”€â”€ main.dart              # app entry point
+â”œâ”€â”€ app_state.dart         # profiles, history, library, privacy state
+â”œâ”€â”€ app_version.dart       # single release version constant
+â”œâ”€â”€ models.dart            # shared data models
+â”œâ”€â”€ player_session.dart    # playback session, failover, progress
+â”œâ”€â”€ desktop/               # desktop window/title-bar integration
+â”œâ”€â”€ screens/               # home, shorts, search, library, detail, player, channel, settings
+â”œâ”€â”€ services/              # content providers, extensions, feed learning, fuzzy search, HTTP
+â”œâ”€â”€ watch/                 # watch page + launcher
+â”œâ”€â”€ widgets/               # shared UI, media actions, profile switcher, privacy lock
+â””â”€â”€ theme.dart             # Material 3 theme
 android/                   # Android runner, extension host channel and signing configuration
 desktop_ext_host/          # Kotlin/JVM CloudStream extension host for Windows
 windows/                   # Windows runner (native fullscreen channel) and build script
@@ -151,7 +151,7 @@ assets/                    # profile artwork and app icon
 
 ## Updates
 
-The app checks the latest GitHub release for its platform and offers a download when a newer version is published; Settings → About has a manual **Check for updates** action.
+The app checks the latest GitHub release for its platform and offers a download when a newer version is published; Settings â†’ About has a manual **Check for updates** action.
 
 - Android: https://github.com/Shabd45261/Streamix/releases
 - Windows PC: https://github.com/Shabd45261/Streamix-PC/releases

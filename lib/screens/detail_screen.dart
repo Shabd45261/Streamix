@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../app_state.dart';
@@ -10,6 +10,7 @@ import '../services/youtube.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/library_button.dart';
+import '../widgets/media_actions.dart';
 import '../widgets/stream_picker.dart';
 import 'player_screen.dart';
 
@@ -153,7 +154,7 @@ class _DetailScreenState extends State<DetailScreen> {
         backgroundColor: AppColors.surface,
         shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(22))),
         builder: (sheetCtx) => StreamPickerSheet(
-          title: chosen == null ? 'Select stream' : 'S${chosen.season}E${chosen.episode} · Select stream',
+          title: chosen == null ? 'Select stream' : 'S${chosen.season}E${chosen.episode} Â· Select stream',
           loader: () => extension != null
               ? ProviderRegistry.instance.loadLinks(extension, media.id, chosen?.data ?? media.streamUrl)
               : CastleService.streams(media, episode: chosen),
@@ -208,7 +209,7 @@ class _DetailScreenState extends State<DetailScreen> {
     final session = context.read<PlayerSession>();
     final media = MediaItem(
       id: 'trailer-${item.id}',
-      title: '${item.title} — Trailer',
+      title: '${item.title} â€” Trailer',
       type: 'youtube',
       subtitle: 'YouTube trailer',
     );
@@ -255,6 +256,17 @@ class _DetailScreenState extends State<DetailScreen> {
               ),
             ),
           ),
+          actions: [
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: IconButton(
+                style: IconButton.styleFrom(backgroundColor: Colors.black.withValues(alpha: .45)),
+                icon: const Icon(Icons.more_horiz_rounded),
+                tooltip: 'More actions',
+                onPressed: () => showMediaActions(context, item, source: 'home'),
+              ),
+            ),
+          ],
           flexibleSpace: FlexibleSpaceBar(
             background: Stack(fit: StackFit.expand, children: [
               Hero(
@@ -311,7 +323,7 @@ class _DetailScreenState extends State<DetailScreen> {
               Wrap(spacing: 8, runSpacing: 6, children: [
                 _chip(item.type == 'series' ? 'Series' : 'Movie'),
                 if (item.subtitle.isNotEmpty) _chip(item.subtitle),
-                if (item.rating.isNotEmpty) _chip('★ ${item.rating}'),
+                if (item.rating.isNotEmpty) _chip('â˜… ${item.rating}'),
                 if (_runtime.isNotEmpty) _chip(_runtime),
               ]),
               if (item.genres.isNotEmpty) ...[
@@ -396,7 +408,7 @@ class _DetailScreenState extends State<DetailScreen> {
           ),
           SliverList(
             delegate: SliverChildBuilderDelegate(
-              (_, i) => _EpisodeCard(episode: episodes[i], onTap: () => _play(episode: episodes[i])),
+              (_, i) => _EpisodeCard(episode: episodes[i], seriesId: item.id, onTap: () => _play(episode: episodes[i])),
               childCount: episodes.length,
             ),
           ),
@@ -450,9 +462,15 @@ class _DetailScreenState extends State<DetailScreen> {
 class _EpisodeCard extends StatelessWidget {
   final EpisodeItem episode;
   final VoidCallback onTap;
-  const _EpisodeCard({required this.episode, required this.onTap});
+  final String seriesId;
+  const _EpisodeCard({required this.episode, required this.onTap, required this.seriesId});
   @override
   Widget build(BuildContext context) {
+    final app = context.watch<AppState>();
+    final progress = app.progressFor(seriesId);
+    final isCurrent = progress != null && progress.season == episode.season && progress.episode == episode.episode;
+    final watched = isCurrent && progress!.finished;
+    final inProgress = isCurrent && !progress!.finished && progress.positionMs > 0;
     return GestureDetector(
       onTap: onTap,
       child: Container(
@@ -467,16 +485,18 @@ class _EpisodeCard extends StatelessWidget {
               height: 72,
               child: Stack(fit: StackFit.expand, children: [
                 NetImage(episode.thumbnail, fallback: Icons.play_circle_outline),
-                Container(color: Colors.black26, child: const Icon(Icons.play_circle_fill_rounded, size: 28)),
+                Container(color: Colors.black26, child: Icon(watched ? Icons.check_circle_rounded : Icons.play_circle_fill_rounded, size: 28, color: watched ? Colors.greenAccent : Colors.white)),
+                if (inProgress)
+                  const Positioned(left: 0, right: 0, bottom: 0, child: LinearProgressIndicator(minHeight: 3)),
               ]),
             ),
           ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('S${episode.season} E${episode.episode} • ${episode.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, height: 1.2)),
+              Text('S${episode.season} E${episode.episode} â€¢ ${episode.title}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13, height: 1.2)),
               const SizedBox(height: 4),
-              Text(episode.description.isEmpty ? 'Tap to play this episode' : episode.description, maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(color: AppColors.muted, fontSize: 11.5, height: 1.3)),
+              Text(watched ? 'Watched' : (episode.description.isEmpty ? 'Tap to play this episode' : episode.description), maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(color: watched ? Colors.greenAccent.withValues(alpha: .8) : AppColors.muted, fontSize: 11.5, height: 1.3)), 
             ]),
           ),
         ]),

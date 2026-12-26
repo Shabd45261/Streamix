@@ -175,21 +175,33 @@ class ProviderRegistry extends ChangeNotifier {
   bool _managerListening = false;
   bool _initializing = false;
   bool _hostExitHooked = false;
+  int _restartAttempts = 0;
+  DateTime? _lastRestart;
 
   /// The desktop JVM host died (crash, killed, OOM). Its loaded-extension
   /// table is gone, so drop our bookkeeping and let the next access restart
   /// the host and reload the installed extensions.
   void _onHostExit() {
     if (_loadedPaths.isEmpty && _extensions.isEmpty) return;
-    debugPrint('[providers] extension runtime exited; dropping stale providers and reloading');
+    final now = DateTime.now();
+    if (_lastRestart == null || now.difference(_lastRestart!) > const Duration(minutes: 2)) {
+      _restartAttempts = 0;
+    }
+    _restartAttempts += 1;
+    _lastRestart = now;
+    debugPrint('[providers] extension runtime exited; scheduling reload (attempt $_restartAttempts)');
     _loadedPaths.clear();
     _extensions.clear();
     _pluginErrors.clear();
-    _runtimeError = null;
+    _runtimeError = _restartAttempts > 5
+        ? 'The extension runtime stopped repeatedly. Open Settings > Extensions and tap Reload providers.'
+        : 'The extension runtime stopped and is restarting.';
     _installedSignature = '';
     _loading = null;
     notifyListeners();
-    Future<void>.delayed(const Duration(milliseconds: 400), () {
+    if (_restartAttempts > 5) return;
+    final delayMs = (400 * (1 << (_restartAttempts - 1).clamp(0, 4))).clamp(400, 8000);
+    Future<void>.delayed(Duration(milliseconds: delayMs), () {
       if (!supported || _loadedPaths.isNotEmpty) return;
       ensureLoaded().catchError(
         (Object e) => debugPrint('[providers] reload after host exit failed: $e'),

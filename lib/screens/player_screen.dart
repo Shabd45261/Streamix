@@ -11,6 +11,7 @@ import '../desktop/desktop_window.dart';
 import '../player/seek_bar.dart';
 import '../player_session.dart';
 import '../services/playback_resolver.dart';
+import '../design/ui_settings.dart';
 import '../services/castle.dart';
 import '../services/youtube.dart';
 import '../services/system_channel.dart';
@@ -30,6 +31,10 @@ class PlayerScreen extends StatefulWidget {
 class _PlayerScreenState extends State<PlayerScreen>
     with WidgetsBindingObserver {
   bool _controls = true;
+
+  int get _seekSeconds {
+    try { return context.read<UiSettings>().seekSeconds; } catch (_) { return 10; }
+  }
   Timer? _hideTimer;
   bool _locked = false;
   _FitMode _fitMode = _FitMode.normal;
@@ -386,11 +391,11 @@ class _PlayerScreenState extends State<PlayerScreen>
         key == LogicalKeyboardKey.arrowDown) {
       if (_controls) return KeyEventResult.ignored;
       if (key == LogicalKeyboardKey.arrowLeft) {
-        session.seekBy(-10);
-        _bubbleFor('-10s', Icons.replay_10_rounded);
+        session.seekBy(-_seekSeconds);
+        _bubbleFor('-${_seekSeconds}s', Icons.replay_10_rounded);
       } else if (key == LogicalKeyboardKey.arrowRight) {
-        session.seekBy(10);
-        _bubbleFor('+10s', Icons.forward_10_rounded);
+        session.seekBy(_seekSeconds);
+        _bubbleFor('+${_seekSeconds}s', Icons.forward_10_rounded);
       } else if (key == LogicalKeyboardKey.arrowUp) {
         session.setVolume(session.volume + .05);
         _bubbleFor(
@@ -535,7 +540,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text('Space / K  -  play or pause'),
-              Text('J / L or Left / Right  -  seek 10 seconds'),
+              Text('J / L or Left / Right  -  seek (configured step)'),
               Text('Up / Down  -  volume, M  -  mute'),
               Text(
                 'Wheel  -  volume, Shift+Wheel  -  seek, Ctrl+Wheel  -  zoom',
@@ -2461,8 +2466,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                     min: 10,
                     max: 26,
                     onChanged: (v) {
-                      s.subtitleSize = v;
-                      s.bump();
+                      s.setSubtitleAppearance(size: v);
                       setState(() {});
                     },
                   ),
@@ -2476,8 +2480,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                 ])
                   GestureDetector(
                     onTap: () {
-                      s.subtitleColor = color;
-                      s.bump();
+                      s.setSubtitleAppearance(color: color);
                       setState(() {});
                     },
                     child: Container(
@@ -2501,8 +2504,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                 IconButton(
                   icon: const Icon(Icons.remove, size: 16),
                   onPressed: () {
-                    s.captionOffset -= const Duration(milliseconds: 250);
-                    s.bump();
+                    s.setCaptionOffset(s.captionOffset - const Duration(milliseconds: 250));
                     setState(() {});
                   },
                 ),
@@ -2513,8 +2515,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                 IconButton(
                   icon: const Icon(Icons.add, size: 16),
                   onPressed: () {
-                    s.captionOffset += const Duration(milliseconds: 250);
-                    s.bump();
+                    s.setCaptionOffset(s.captionOffset + const Duration(milliseconds: 250));
                     setState(() {});
                   },
                 ),
@@ -2522,8 +2523,7 @@ class _PlayerSheetState extends State<_PlayerSheet> {
                 Switch(
                   value: s.subtitleBackground,
                   onChanged: (v) {
-                    s.subtitleBackground = v;
-                    s.bump();
+                    s.setSubtitleAppearance(background: v);
                     setState(() {});
                   },
                 ),

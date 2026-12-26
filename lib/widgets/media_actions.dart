@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../app_state.dart';
 import 'collection_sheet.dart';
@@ -64,6 +65,26 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
     }
     await Clipboard.setData(ClipboardData(text: link));
     _snack('Link copied to clipboard.');
+  }
+
+  Future<void> _openInBrowser() async {
+    final link = _shareLink;
+    if (link.isEmpty) {
+      _snack('No web link for this item.');
+      return;
+    }
+    final uri = Uri.tryParse(link);
+    if (uri == null) {
+      _snack('This link is invalid.');
+      return;
+    }
+    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    if (!ok && mounted) _snack('Could not open the link.');
+  }
+
+  Future<void> _copyTitle() async {
+    await Clipboard.setData(ClipboardData(text: item.title));
+    _snack('Title copied.');
   }
 
   Future<void> _play({EpisodeItem? episode}) async {
@@ -205,7 +226,28 @@ class _MediaActionsSheetState extends State<MediaActionsSheet> {
       _action(saved ? Icons.bookmark_remove_outlined : Icons.bookmark_add_outlined, saved ? 'In Library' : 'Add to Library', _toggleWatchlist),
       _action(liked ? Icons.favorite : Icons.favorite_border, liked ? 'Liked' : 'Like', _toggleLiked),
       _action(watched ? Icons.visibility_off_outlined : Icons.visibility_outlined, watched ? 'Mark as unwatched' : 'Mark as watched', _toggleWatched),
+      if (app.progressFor(item.id) != null) ...[
+        _action(Icons.restart_alt_rounded, 'Remove from Continue Watching', () async {
+          final prev = app.progressFor(item.id);
+          await app.removeProgress(item.id, type: item.type);
+          if (mounted) Navigator.pop(context, true);
+          if (prev != null && context.mounted) showUndoMessage(context, 'Removed from Continue Watching.', () => app.restoreProgress([prev]));
+        }),
+        if (!(app.progressFor(item.id)?.finished ?? false))
+          _action(Icons.check_circle_outline_rounded, 'Mark as finished', () async {
+            final prev = app.progressFor(item.id);
+            await app.markWatched(item);
+            if (mounted) {
+              Navigator.pop(context, true);
+              showUndoMessage(context, 'Marked as finished.', () {
+                if (prev != null) { app.restoreProgress([prev]); } else { app.removeProgress(item.id, type: item.type); }
+              });
+            }
+          }),
+      ],
       _action(Icons.share_outlined, isYt ? 'Copy link' : 'Share link', _copyLink),
+      _action(Icons.open_in_new_rounded, 'Open in browser', _openInBrowser),
+      _action(Icons.copy_all_outlined, 'Copy title', _copyTitle),
       if (widget.source == 'history') _action(Icons.delete_outline, 'Remove from history', () async {
         final app = context.read<AppState>();
         final existing = app.history.where((h) => h.id == item.id).toList();

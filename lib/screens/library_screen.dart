@@ -55,6 +55,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
   bool _libSearching = false;
   String _libQuery = '';
   final _libSearch = TextEditingController();
+  bool _selectMode = false;
+  final Set<String> _selectedIds = <String>{};
 
   @override
   void initState() {
@@ -82,6 +84,92 @@ class _LibraryScreenState extends State<LibraryScreen> {
 
   void _snack(String message) {
     showAppMessage(context, message);
+  }
+
+  void _toggleSelectMode([bool? value]) {
+    setState(() {
+      _selectMode = value ?? !_selectMode;
+      if (!_selectMode) _selectedIds.clear();
+    });
+  }
+
+  void _toggleSelected(String id) {
+    setState(() {
+      if (_selectedIds.contains(id)) {
+        _selectedIds.remove(id);
+      } else {
+        _selectedIds.add(id);
+      }
+    });
+  }
+
+  Future<void> _deleteSelected(AppState app) async {
+    final ids = _selectedIds.toSet();
+    if (ids.isEmpty) return;
+    switch (_tab) {
+      case _LibTab.watchlist:
+        for (final id in ids) {
+          app.removeFromWatchlist(id);
+        }
+        break;
+      case _LibTab.liked:
+        for (final id in ids) {
+          app.toggleLiked(id, type: 'movie');
+        }
+        break;
+      case _LibTab.history:
+        for (final id in ids) {
+          await app.removeHistory(id);
+        }
+        break;
+      case _LibTab.continueWatching:
+        for (final id in ids) {
+          await app.removeContinueWatching(id);
+        }
+        break;
+    }
+    _snack('Removed ${ids.length} item(s).');
+    _toggleSelectMode(false);
+  }
+
+  Future<void> _openBulkSelectDialog(AppState app, List<({String id, String title})> items) async {
+    final selected = _selectedIds.toSet();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setLocal) {
+        return AlertDialog(
+          title: const Text('Select items'),
+          content: SizedBox(
+            width: 420,
+            height: 420,
+            child: ListView.builder(
+              itemCount: items.length,
+              itemBuilder: (_, i) {
+                final it = items[i];
+                final on = selected.contains(it.id);
+                return CheckboxListTile(
+                  value: on,
+                  title: Text(it.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  onChanged: (v) {
+                    setLocal(() { if (v == true) selected.add(it.id); else selected.remove(it.id); });
+                  },
+                );
+              },
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () {
+                setState(() { _selectedIds..clear()..addAll(selected); _selectMode = selected.isNotEmpty; });
+                Navigator.pop(ctx);
+              },
+              child: const Text('Apply'),
+            ),
+          ],
+        );
+      }),
+    );
   }
 
   /// The player opens immediately and shows its loading/error frame while the
@@ -466,6 +554,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   icon: const Icon(Icons.more_vert, size: 19),
                   onSelected: (value) => _sectionMenu(app, value, active),
                   itemBuilder: (_) => [
+                    PopupMenuItem(value: 'select', child: Text(_selectMode ? 'Cancel selection' : 'Select items')),
+                    if (_selectMode)
+                      PopupMenuItem(value: 'delete_selected', child: Text('Delete selected (${_selectedIds.length})')),
+                    if (_selectMode)
+                      const PopupMenuItem(value: 'move_watchlist', child: Text('Move selected to Watch Later')),
                     PopupMenuItem(
                       value: 'clear',
                       child: Text(switch (active) {
@@ -475,7 +568,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                         _LibTab.history => 'Clear history',
                       }),
                     ),
-                    const PopupMenuItem(value: 'hidden', child: Text('Hidden titles & channels…')),
+                    const PopupMenuItem(value: 'hidden', child: Text('Hidden titles & channels')),
                   ],
                 ),
               ]),
@@ -492,6 +585,43 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _sectionMenu(AppState app, String value, _LibTab active) async {
     if (value == 'hidden') {
       await _showHiddenSheet(app);
+      return;
+    }
+    if (value == 'select') {
+      final items = <({String id, String title})>[];
+      switch (active) {
+        case _LibTab.watchlist:
+          for (final e in app.watchlist) { items.add((id: e.id, title: e.title)); }
+        case _LibTab.liked:
+          for (final e in app.likedEntries) { items.add((id: e.id, title: e.title)); }
+        case _LibTab.history:
+          for (final h in app.history.where((h) => profileForHistory(h) == app.profile)) { items.add((id: h.id, title: h.title)); }
+        case _LibTab.continueWatching:
+          for (final p in app.continueWatching) { items.add((id: p.id, title: p.title)); }
+      }
+      await _openBulkSelectDialog(app, items);
+      return;
+    }
+    if (value == 'delete_selected') {
+      await _deleteSelected(app);
+      return;
+    }
+    if (value == 'move_watchlist') {
+      final ids = _selectedIds.toSet();
+      final byId = <String, SavedEntry>{};
+      for (final e in app.watchlist) { byId[e.id] = e; }
+      for (final e in app.likedEntries) { byId[e.id] = e; }
+      for (final h in app.history) { byId[h.id] = SavedEntry.fromHistory(h); }
+      for (final p in app.continueWatching) {
+        byId[p.id] = SavedEntry(id: p.id, title: p.title, type: p.type, poster: p.poster, subtitle: p.subtitle, savedAt: DateTime.now().millisecondsSinceEpoch);
+      }
+      var moved = 0;
+      for (final id in ids) {
+        final e = byId[id];
+        if (e != null) { app.addToWatchlist(e); moved++; }
+      }
+      _snack('Moved $moved item(s) to Watch Later.');
+      _toggleSelectMode(false);
       return;
     }
     if (value != 'clear') return;

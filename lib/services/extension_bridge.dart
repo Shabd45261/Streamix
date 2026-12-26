@@ -257,6 +257,10 @@ class DesktopExtensionBridge implements ExtensionBridge {
         .listen(
       (line) {
         if (line.trim().isEmpty) return;
+        if (line.length > 2 * 1024 * 1024) {
+          debugPrint('[exthost] dropping oversized frame (${line.length} chars)');
+          return;
+        }
         Map<String, dynamic> frame;
         try {
           final decoded = jsonDecode(line);

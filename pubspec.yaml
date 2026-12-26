@@ -1,7 +1,7 @@
-name: streamix_app
+﻿name: streamix_app
 description: Streamix - movies, adult, and YouTube in one app.
 publish_to: 'none'
-version: 1.1.3+288
+version: 1.1.4+289
 
 environment:
   sdk: ^3.12.2

@@ -442,6 +442,55 @@ class _ShortsScreenState extends State<ShortsScreen> {
     )));
   }
 
+  String _shortUrl(ShortItem item) {
+    final id = item.id;
+    if (id.isNotEmpty) return 'https://www.youtube.com/watch?v=$id';
+    return item.streamUrl;
+  }
+
+  Future<void> _shareCurrent(ShortItem item) async {
+    final url = _shortUrl(item);
+    await Clipboard.setData(ClipboardData(text: url));
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text('Link copied'), duration: Duration(seconds: 2)));
+  }
+
+  void _saveCurrent(ShortItem item) {
+    final app = context.read<AppState>();
+    final entry = SavedEntry(
+      id: item.id.isEmpty ? item.title : item.id,
+      title: item.title,
+      type: 'short',
+      poster: item.thumbnail,
+      subtitle: item.channelName,
+      savedAt: DateTime.now().millisecondsSinceEpoch,
+    );
+    app.addToWatchlist(entry);
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text('Saved to Watch Later'), duration: Duration(seconds: 2)));
+  }
+
+  Future<void> _openComments(ShortItem item) async {
+    // In-app comments are not available; open/copy source link as a useful fallback.
+    await _shareCurrent(item);
+  }
+
+  Future<void> _moreCurrent(ShortItem item) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(leading: const Icon(Icons.copy_rounded), title: const Text('Copy link'), onTap: () async { Navigator.pop(ctx); await _shareCurrent(item); }),
+          ListTile(leading: const Icon(Icons.bookmark_add_outlined), title: const Text('Save to Watch Later'), onTap: () { Navigator.pop(ctx); _saveCurrent(item); }),
+          ListTile(leading: const Icon(Icons.person_outline_rounded), title: const Text('Open channel'), onTap: () { Navigator.pop(ctx); _openChannel(item); }),
+        ]),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isAdult = ctx == 'adult';
@@ -763,14 +812,30 @@ class _ShortsScreenState extends State<ShortsScreen> {
               icon: Icons.chat_bubble_outline_rounded,
               color: Colors.white,
               label: commentCount,
-              onTap: () {},
+              onTap: () => _openComments(item),
             ),
             const SizedBox(height: 18),
             _actionButton(
               icon: Icons.share_outlined,
               color: Colors.white,
               label: 'Share',
-              onTap: () {},
+              onTap: () => _shareCurrent(item),
+            ),
+            const SizedBox(height: 18),
+            _actionButton(
+              icon: context.watch<AppState>().inWatchlist(item.id.isEmpty ? item.title : item.id)
+                  ? Icons.bookmark
+                  : Icons.bookmark_border_rounded,
+              color: Colors.white,
+              label: 'Save',
+              onTap: () => _saveCurrent(item),
+            ),
+            const SizedBox(height: 18),
+            _actionButton(
+              icon: Icons.more_horiz_rounded,
+              color: Colors.white,
+              label: 'More',
+              onTap: () => _moreCurrent(item),
             ),
           ]),
         ),

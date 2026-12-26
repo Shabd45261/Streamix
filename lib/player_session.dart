@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -41,6 +42,12 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   bool allSourcesFailed = false;
   bool _recovering = false;
 
+  // Simple up-next queue (session-local). Used by mini-player next/prev.
+  List<MediaItem> queue = const [];
+  int queueIndex = -1;
+  bool get hasNext => queue.isNotEmpty && queueIndex >= 0 && queueIndex < queue.length - 1;
+  bool get hasPrevious => queue.isNotEmpty && queueIndex > 0;
+
   static const _ua = 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
 
   List<VideoAudioTrack> audioTracks = [];
@@ -69,6 +76,24 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   Color subtitleColor = Colors.white;
   bool subtitleBackground = true;
 
+  Future<void> setCaptionOffset(Duration value) async {
+    captionOffset = value;
+    notifyListeners();
+    _sp ??= await SharedPreferences.getInstance();
+    await _sp!.setInt('sub_offset_ms', value.inMilliseconds);
+  }
+
+  Future<void> setSubtitleAppearance({double? size, Color? color, bool? background}) async {
+    if (size != null) subtitleSize = size;
+    if (color != null) subtitleColor = color;
+    if (background != null) subtitleBackground = background;
+    notifyListeners();
+    _sp ??= await SharedPreferences.getInstance();
+    await _sp!.setDouble('sub_size', subtitleSize);
+    await _sp!.setInt('sub_color', subtitleColor.toARGB32());
+    await _sp!.setBool('sub_bg', subtitleBackground);
+  }
+
   Duration resumePosition = Duration.zero;
   bool resumePrompt = false;
 
@@ -92,6 +117,13 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   /// as soon as a newer request supersedes them, so double taps never race.
   int _openSerial = 0;
   Future<void> Function()? _retryAction;
+  double _defaultSpeedPref = 1.0;
+  bool _askResumePref = true;
+
+  void configurePlaybackDefaults({double? defaultSpeed, bool? askResume}) {
+    if (defaultSpeed != null) _defaultSpeedPref = defaultSpeed.clamp(0.25, 3.0).toDouble();
+    if (askResume != null) _askResumePref = askResume;
+  }
 
   /// Label shown on the loading frame while sources are resolved/connected.
   String phaseLabel = '';
@@ -175,6 +207,8 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     required Future<List<StreamOption>> Function() loader,
     Duration? startAt,
     bool recordHistory = true,
+    double defaultSpeed = 1.0,
+    bool askResume = true,
   }) async {
     final serial = ++_openSerial;
     _saveTimer?.cancel();
@@ -207,7 +241,17 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
       providerSubtitles = const [];
       extraSubtitles = const [];
     }
-    _retryAction = () => start(media, episode: episode, loader: loader, startAt: startAt, recordHistory: recordHistory);
+    _sp ??= await SharedPreferences.getInstance();
+    final ds = defaultSpeed ?? _sp?.getDouble('ui_default_speed') ?? _defaultSpeedPref;
+    final ar = askResume ?? _sp?.getBool('ui_ask_resume') ?? _askResumePref;
+    _defaultSpeedPref = ds;
+    _askResumePref = ar;
+    captionOffset = Duration(milliseconds: _sp?.getInt('sub_offset_ms') ?? captionOffset.inMilliseconds);
+    subtitleSize = _sp?.getDouble('sub_size') ?? subtitleSize;
+    final subColor = _sp?.getInt('sub_color');
+    if (subColor != null) subtitleColor = Color(subColor);
+    subtitleBackground = _sp?.getBool('sub_bg') ?? subtitleBackground;
+    _retryAction = () => start(media, episode: episode, loader: loader, startAt: startAt, recordHistory: recordHistory, defaultSpeed: ds, askResume: ar);
     notifyListeners();
 
     List<StreamOption> options;
@@ -242,6 +286,8 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
       episode: episode,
       startAt: startAt,
       recordHistory: recordHistory,
+      defaultSpeed: ds,
+      askResume: ar,
     );
   }
 
@@ -266,6 +312,8 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
     EpisodeItem? episode,
     Duration? startAt,
     bool recordHistory = true,
+    double defaultSpeed = 1.0,
+    bool askResume = true,
   }) async {
     final serial = ++_openSerial;
     _saveTimer?.cancel();
@@ -360,7 +408,9 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
         _sp ??= await SharedPreferences.getInstance();
         final memoryId = episode != null ? '${media.id}:${episode.season}:${episode.episode}' : media.id;
         final savedSpeed = _sp?.getDouble('speed_$memoryId');
-        speed = (savedSpeed != null && savedSpeed >= .25 && savedSpeed <= 3) ? savedSpeed : 1.0;
+        final ds = defaultSpeed ?? _defaultSpeedPref;
+    final fallbackSpeed = (ds >= .25 && ds <= 3) ? ds : 1.0;
+        speed = (savedSpeed != null && savedSpeed >= .25 && savedSpeed <= 3) ? savedSpeed : fallbackSpeed;
         if (speed != 1.0) await candidate.setPlaybackSpeed(speed);
         if (startAt != null && startAt > Duration.zero) {
           await candidate.seekTo(startAt);
@@ -368,7 +418,11 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
           final saved = _sp?.getInt(_resumeKey(media, episode)) ?? 0;
           if (saved > 5000 && saved < candidate.value.duration.inMilliseconds - 5000) {
             resumePosition = Duration(milliseconds: saved);
-            resumePrompt = true;
+            if (askResume ?? _askResumePref) {
+              resumePrompt = true;
+            } else {
+              await candidate.seekTo(resumePosition);
+            }
           }
         }
         await candidate.play();
@@ -864,6 +918,123 @@ class PlayerSession extends ChangeNotifier implements PlayerController {
   void expand() {
     minimized = false;
     notifyListeners();
+  }
+
+  static const _queueKey = 'player_queue_v1';
+
+  Map<String, dynamic> _queueItemToJson(MediaItem m) => {
+        'id': m.id,
+        'title': m.title,
+        'poster': m.poster,
+        'backdrop': m.backdrop,
+        'logo': m.logo,
+        'type': m.type,
+        'subtitle': m.subtitle,
+        'description': m.description,
+        'streamUrl': m.streamUrl,
+        'channelName': m.channelName,
+        'channelAvatar': m.channelAvatar,
+        'channelId': m.channelId,
+        'duration': m.duration,
+        'rating': m.rating,
+        'views': m.views,
+        'uploaded': m.uploaded,
+        'trailerId': m.trailerId,
+        'source': m.source,
+      };
+
+  MediaItem _queueItemFromJson(Map<String, dynamic> j) => MediaItem(
+        id: (j['id'] ?? '').toString(),
+        title: (j['title'] ?? '').toString(),
+        poster: (j['poster'] ?? '').toString(),
+        backdrop: (j['backdrop'] ?? '').toString(),
+        logo: (j['logo'] ?? '').toString(),
+        type: (j['type'] ?? 'movie').toString(),
+        subtitle: (j['subtitle'] ?? '').toString(),
+        description: (j['description'] ?? '').toString(),
+        streamUrl: (j['streamUrl'] ?? '').toString(),
+        channelName: (j['channelName'] ?? '').toString(),
+        channelAvatar: (j['channelAvatar'] ?? '').toString(),
+        channelId: (j['channelId'] ?? '').toString(),
+        duration: (j['duration'] ?? '').toString(),
+        rating: (j['rating'] ?? '').toString(),
+        views: (j['views'] ?? '').toString(),
+        uploaded: (j['uploaded'] ?? '').toString(),
+        trailerId: (j['trailerId'] ?? '').toString(),
+        source: (j['source'] ?? '').toString(),
+      );
+
+  Future<void> _saveQueue() async {
+    try {
+      _sp ??= await SharedPreferences.getInstance();
+      final data = {
+        'index': queueIndex,
+        'items': queue.map(_queueItemToJson).toList(),
+      };
+      await _sp!.setString(_queueKey, jsonEncode(data));
+    } catch (_) {}
+  }
+
+  Future<void> restoreQueue() async {
+    try {
+      _sp ??= await SharedPreferences.getInstance();
+      final raw = _sp!.getString(_queueKey);
+      if (raw == null || raw.isEmpty) return;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return;
+      final items = (decoded['items'] as List? ?? const [])
+          .whereType<Map>()
+          .map((e) => _queueItemFromJson(Map<String, dynamic>.from(e)))
+          .toList();
+      if (items.isEmpty) return;
+      queue = items;
+      queueIndex = ((decoded['index'] as num?)?.toInt() ?? 0).clamp(0, items.length - 1);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> reorderQueue(int oldIndex, int newIndex) async {
+    if (oldIndex < 0 || oldIndex >= queue.length) return;
+    if (newIndex < 0 || newIndex > queue.length) return;
+    final items = List<MediaItem>.from(queue);
+    var target = newIndex;
+    if (oldIndex < target) target -= 1;
+    final item = items.removeAt(oldIndex);
+    items.insert(target.clamp(0, items.length), item);
+    // keep current item index stable
+    final currentId = (queueIndex >= 0 && queueIndex < queue.length) ? queue[queueIndex].id : null;
+    queue = items;
+    if (currentId != null) {
+      final found = queue.indexWhere((e) => e.id == currentId);
+      queueIndex = found >= 0 ? found : queueIndex.clamp(0, queue.length - 1);
+    }
+    await _saveQueue();
+    notifyListeners();
+  }
+
+  Future<void> playQueue(List<MediaItem> items, int index, {Map<String, dynamic>? initialData}) async {
+    queue = List<MediaItem>.from(items);
+    queueIndex = index.clamp(0, items.isEmpty ? 0 : items.length - 1);
+    await _saveQueue();
+    if (queue.isEmpty) return;
+    final media = queue[queueIndex];
+    await start(media, loader: () => resolveStreams(media));
+  }
+
+  Future<void> playNext() async {
+    if (!hasNext) return;
+    queueIndex += 1;
+    await _saveQueue();
+    final media = queue[queueIndex];
+    await start(media, loader: () => resolveStreams(media));
+  }
+
+  Future<void> playPrevious() async {
+    if (!hasPrevious) return;
+    queueIndex -= 1;
+    await _saveQueue();
+    final media = queue[queueIndex];
+    await start(media, loader: () => resolveStreams(media));
   }
 
   Future<void> close() async {

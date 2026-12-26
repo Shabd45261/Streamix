@@ -40,8 +40,11 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.PrintStream
+import java.net.URL
 import java.net.URLClassLoader
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 
@@ -474,9 +477,16 @@ fun main(args: Array<String>) {
     synchronized(protoOut) { protoOut.println("""{"ready":true,"version":"1.2.0"}""") }
 
     val stdin = System.`in`.bufferedReader(Charsets.UTF_8)
+    val executor = Executors.newFixedThreadPool(8) { r ->
+        Thread(r).apply { isDaemon = true; name = "req-${UUID.randomUUID().toString().take(6)}" }
+    }
     while (true) {
         val line = stdin.readLine() ?: break
         if (line.isBlank()) continue
+        if (line.length > 2 * 1024 * 1024) {
+            log("Dropped oversized request frame (${line.length} chars)")
+            continue
+        }
         val node = try {
             mapper.readTree(line)
         } catch (t: Throwable) {
@@ -491,9 +501,7 @@ fun main(args: Array<String>) {
             }
             break
         }
-        // Each request runs on its own daemon thread: home pages issue several
-        // provider calls in parallel and some take tens of seconds.
-        Thread {
+        executor.execute {
             val reply: Map<String, Any?> = try {
                 mapOf("id" to id, "ok" to true, "result" to handle(host, method, node.path("params")))
             } catch (t: Throwable) {
@@ -506,7 +514,9 @@ fun main(args: Array<String>) {
                 mapper.writeValueAsString(mapOf("id" to id, "ok" to false, "error" to "Serialization failed: ${t.message}"))
             }
             synchronized(protoOut) { protoOut.println(frame) }
-        }.apply { isDaemon = true; name = "req-$method-${UUID.randomUUID().toString().take(6)}" }.start()
+        }
     }
+    executor.shutdown()
+    try { executor.awaitTermination(2, TimeUnit.SECONDS) } catch (_: Throwable) {}
     log("stdin closed, exiting")
 }

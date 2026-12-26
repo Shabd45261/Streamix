@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
 
 import '../app_version.dart';
 
 import 'package:flutter/material.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -473,6 +475,72 @@ class _AppearanceSection extends StatelessWidget {
 class _ProfilesSection extends StatelessWidget {
   const _ProfilesSection();
 
+  Future<void> _setPin(BuildContext context, {required bool change}) async {
+    final app = context.read<AppState>();
+    final pin = TextEditingController();
+    final confirm = TextEditingController();
+    final current = TextEditingController();
+    String? error;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) {
+        void submit() {
+          final next = pin.text.trim();
+          if (change && !app.verifyPin(current.text.trim())) { setState(() => error = 'Current PIN is incorrect.'); return; }
+          if (!RegExp(r'^\d{4}$').hasMatch(next)) { setState(() => error = 'Use a 4-digit PIN.'); return; }
+          if (next != confirm.text.trim()) { setState(() => error = 'PINs do not match.'); return; }
+          Navigator.pop(ctx, true);
+        }
+        return AlertDialog(
+          title: Text(change ? 'Change Adult PIN' : 'Set Adult PIN'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (change) TextField(controller: current, autofocus: true, obscureText: true, keyboardType: TextInputType.number, maxLength: 4, decoration: const InputDecoration(labelText: 'Current PIN', counterText: '')),
+            TextField(controller: pin, autofocus: !change, obscureText: true, keyboardType: TextInputType.number, maxLength: 4, decoration: const InputDecoration(labelText: 'New 4-digit PIN', counterText: '')),
+            const SizedBox(height: 8),
+            TextField(controller: confirm, obscureText: true, keyboardType: TextInputType.number, maxLength: 4, decoration: const InputDecoration(labelText: 'Confirm PIN', counterText: ''), onSubmitted: (_) => submit()),
+            if (error != null) ...[const SizedBox(height: 8), Text(error!, style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 12))],
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            FilledButton(onPressed: submit, child: const Text('Save PIN')),
+          ],
+        );
+      }),
+    );
+    if (ok != true) return;
+    await app.setPin(pin.text.trim());
+    app.unlockAdult();
+    if (context.mounted) showAppMessage(context, change ? 'Adult PIN updated.' : 'Adult PIN set.', tone: AppMessageTone.success);
+  }
+
+  Future<void> _removePin(BuildContext context) async {
+    final app = context.read<AppState>();
+    final current = TextEditingController();
+    String? error;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(builder: (ctx, setState) => AlertDialog(
+        title: const Text('Remove Adult PIN?'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('The Adult profile will no longer require a PIN on this device.'),
+          const SizedBox(height: 10),
+          TextField(controller: current, autofocus: true, obscureText: true, keyboardType: TextInputType.number, maxLength: 4, decoration: const InputDecoration(labelText: 'Current PIN', counterText: '')),
+          if (error != null) ...[const SizedBox(height: 8), Text(error!, style: TextStyle(color: Theme.of(ctx).colorScheme.error, fontSize: 12))],
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () {
+            if (!app.verifyPin(current.text.trim())) { setState(() => error = 'Current PIN is incorrect.'); return; }
+            Navigator.pop(ctx, true);
+          }, child: const Text('Remove')),
+        ],
+      )),
+    );
+    if (ok != true) return;
+    await app.clearPin();
+    if (context.mounted) showAppMessage(context, 'Adult PIN removed.', tone: AppMessageTone.success);
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
@@ -496,6 +564,29 @@ class _ProfilesSection extends StatelessWidget {
             value: app.hidden[p] != true,
             onChanged: (visible) => app.setHidden(p, !visible),
           ),
+        const Divider(height: 20),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: Icon(app.hasPin ? Icons.lock_rounded : Icons.lock_open_rounded),
+          title: Text(app.hasPin ? 'Adult PIN is set' : 'Set Adult PIN', style: const TextStyle(fontSize: 14)),
+          subtitle: Text(app.hasPin ? 'The Adult profile requires a 4-digit PIN on this device.' : 'Protect the Adult profile with a 4-digit PIN on this device.', style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+          trailing: Wrap(spacing: 4, children: [
+            if (app.hasPin) TextButton(onPressed: () => _setPin(context, change: true), child: const Text('Change')),
+            if (app.hasPin) TextButton(onPressed: () => _removePin(context), child: const Text('Remove')),
+            if (!app.hasPin) FilledButton.tonal(onPressed: () => _setPin(context, change: false), child: const Text('Set PIN')),
+          ]),
+        ),
+        if (app.hasPin)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.lock_clock_outlined),
+            title: const Text('Lock Adult profile now', style: TextStyle(fontSize: 14)),
+            subtitle: Text('Require the PIN before opening Adult again.', style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant)),
+            onTap: () {
+              app.lockAdult();
+              showAppMessage(context, 'Adult profile locked.', tone: AppMessageTone.success);
+            },
+          ),
       ]),
     );
   }
@@ -507,25 +598,66 @@ class _PlaybackSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
-    return _SectionCard(
-      title: 'Watch history',
-      child: Column(children: [
-        _SwitchRow(
-          title: 'Pause history',
-          subtitle: app.historyPaused ? 'New videos are not being recorded' : 'Videos you watch are recorded',
-          value: app.historyPaused,
-          onChanged: (v) => app.setHistoryPaused(v),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.delete_sweep_outlined),
-          title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
-          subtitle: Text('${app.history.length} entries', style: const TextStyle(fontSize: 11.5)),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _confirmClearHistory(context),
-        ),
-      ]),
-    );
+    final ui = context.watch<UiSettings>();
+    final scheme = Theme.of(context).colorScheme;
+    final note = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
+    return Column(children: [
+      _SectionCard(
+        title: 'Playback',
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          _SwitchRow(
+            title: 'Autoplay next',
+            subtitle: 'Automatically play the next episode or up-next suggestion.',
+            value: ui.autoplay,
+            onChanged: (v) => ui.setAutoplay(v),
+          ),
+          _SwitchRow(
+            title: 'Ask before resuming',
+            subtitle: ui.askResume ? 'Show a resume prompt when saved progress exists.' : 'Resume automatically when progress exists.',
+            value: ui.askResume,
+            onChanged: (v) => ui.setAskResume(v),
+          ),
+          const SizedBox(height: 8),
+          Text('Default speed: ${ui.defaultSpeed.toStringAsFixed(ui.defaultSpeed % 1 == 0 ? 1 : 2)}x', style: note),
+          Slider(
+            value: ui.defaultSpeed,
+            min: 0.5,
+            max: 2.0,
+            divisions: 6,
+            label: '${ui.defaultSpeed.toStringAsFixed(ui.defaultSpeed % 1 == 0 ? 1 : 2)}x',
+            onChanged: (v) => ui.setDefaultSpeed(v),
+          ),
+          Text('Seek step: ${ui.seekSeconds} seconds', style: note),
+          Slider(
+            value: ui.seekSeconds.toDouble(),
+            min: 5,
+            max: 30,
+            divisions: 5,
+            label: '${ui.seekSeconds}s',
+            onChanged: (v) => ui.setSeekSeconds(v.round()),
+          ),
+        ]),
+      ),
+      _SectionCard(
+        title: 'Watch history',
+        child: Column(children: [
+          _SwitchRow(
+            title: 'Pause history',
+            subtitle: app.historyPaused ? 'New videos are not being recorded' : 'Videos you watch are recorded',
+            value: app.historyPaused,
+            onChanged: (v) => app.setHistoryPaused(v),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            leading: const Icon(Icons.delete_sweep_outlined),
+            title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
+            subtitle: Text('${app.history.length} entries', style: note),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () => _confirmClearHistory(context),
+          ),
+        ]),
+      ),
+    ]);
   }
 }
 
@@ -654,50 +786,109 @@ class _StorageSectionState extends State<_StorageSection> {
         await sp.remove('yt_home_cache');
       }, 'Caches cleared.');
 
+  Future<void> _exportBackup() async {
+    final app = context.read<AppState>();
+    try {
+      final json = const JsonEncoder.withIndent('  ').convert(app.exportUserData());
+      final dir = await getApplicationDocumentsDirectory();
+      final now = DateTime.now();
+      String two(int v) => v.toString().padLeft(2, '0');
+      final name = 'streamix-backup-${now.year}${two(now.month)}${two(now.day)}-${two(now.hour)}${two(now.minute)}${two(now.second)}.json';
+      final out = Directory('${dir.path}${Platform.pathSeparator}Streamix');
+      if (!await out.exists()) await out.create(recursive: true);
+      final file = File('${out.path}${Platform.pathSeparator}$name');
+      await file.writeAsString(json, flush: true);
+      await Clipboard.setData(ClipboardData(text: file.path));
+      if (mounted) showAppMessage(context, 'Backup saved to ${file.path} (path copied).', tone: AppMessageTone.success);
+    } catch (e) {
+      if (mounted) showAppMessage(context, 'Could not export backup: $e', tone: AppMessageTone.error);
+    }
+  }
+
+  Future<void> _importBackup() async {
+    final app = context.read<AppState>();
+    final controller = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Import backup'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Text('Paste a Streamix backup JSON, or a file path to a backup .json. This imports profile data on this device.'),
+          const SizedBox(height: 10),
+          TextField(controller: controller, maxLines: 6, decoration: const InputDecoration(hintText: '{"schema":1,...} or C:\\path\\backup.json')),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Import')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    try {
+      var raw = controller.text.trim();
+      if (raw.isEmpty) throw const FormatException('Nothing to import.');
+      final maybeFile = File(raw);
+      if (await maybeFile.exists()) raw = await maybeFile.readAsString();
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) throw const FormatException('Backup JSON must be an object.');
+      final msg = await app.importUserData(decoded.cast<String, dynamic>());
+      if (mounted) showAppMessage(context, msg, tone: AppMessageTone.success);
+    } catch (e) {
+      if (mounted) showAppMessage(context, 'Could not import backup: $e', tone: AppMessageTone.error);
+    }
+  }
+
+  Future<void> _confirmClear(String title, String body, Future<void> Function() action, String done) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Clear')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _runClear(action, done);
+  }
+
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
     final scheme = Theme.of(context).colorScheme;
     final total = _imageBytes + _feedBytes;
     final subtitle = TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant);
-    return _SectionCard(
-      title: 'Caches',
-      child: Column(children: [
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.image_outlined),
-          title: const Text('Clear image cache', style: TextStyle(fontSize: 14)),
-          subtitle: Text('Posters and thumbnails · ${_size(_imageBytes)}', style: subtitle),
-          trailing: _clearing ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.chevron_right),
-          onTap: _clearing ? null : _clearImage,
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.home_outlined),
-          title: const Text('Clear YouTube home cache', style: TextStyle(fontSize: 14)),
-          subtitle: Text('Saved feed and shorts · ${_size(_feedBytes)}', style: subtitle),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: _clearing ? null : _clearFeed,
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.history),
-          title: const Text('Clear watch history', style: TextStyle(fontSize: 14)),
-          subtitle: Text('${app.history.length} entries', style: subtitle),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: _clearing ? null : () => _confirmClearHistory(context),
-        ),
-        const SizedBox(height: Space.s),
-        Row(children: [
-          Expanded(child: Text('About ${_size(total)} cached', style: subtitle)),
-          TextButton.icon(
-            onPressed: _clearing ? null : _clearAll,
-            icon: const Icon(Icons.cleaning_services_outlined),
-            label: const Text('Clear all caches'),
-          ),
+    final p = app.profile.label;
+    return Column(children: [
+      _SectionCard(
+        title: 'Caches',
+        child: Column(children: [
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.image_outlined), title: const Text('Clear image cache', style: TextStyle(fontSize: 14)), subtitle: Text('Posters and thumbnails - ${_size(_imageBytes)}', style: subtitle), trailing: _clearing ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.chevron_right), onTap: _clearing ? null : _clearImage),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.home_outlined), title: const Text('Clear YouTube home cache', style: TextStyle(fontSize: 14)), subtitle: Text('Saved feed and shorts - ${_size(_feedBytes)}', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : _clearFeed),
+          const SizedBox(height: Space.s),
+          Row(children: [Expanded(child: Text('About ${_size(total)} cached', style: subtitle)), TextButton.icon(onPressed: _clearing ? null : _clearAll, icon: const Icon(Icons.cleaning_services_outlined), label: const Text('Clear all caches'))]),
         ]),
-      ]),
-    );
+      ),
+      _SectionCard(
+        title: 'Profile data ($p)',
+        child: Column(children: [
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.history), title: const Text('Clear watch history', style: TextStyle(fontSize: 14)), subtitle: Text('${app.history.length} entries', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : () => _confirmClearHistory(context)),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.play_circle_outline_rounded), title: const Text('Clear Continue Watching', style: TextStyle(fontSize: 14)), subtitle: Text('${app.progress.length} items', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : () => _confirmClear('Clear Continue Watching?', 'This removes in-progress playback for $p.', () async { await app.clearProgress(); }, 'Continue Watching cleared.')),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.search_off_rounded), title: const Text('Clear search history', style: TextStyle(fontSize: 14)), subtitle: Text('${app.recentSearches.length} searches', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : () => _confirmClear('Clear search history?', 'This removes recent searches for $p.', () async { await app.clearRecentSearches(); }, 'Search history cleared.')),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.bookmark_remove_outlined), title: const Text('Clear Library (watchlist)', style: TextStyle(fontSize: 14)), subtitle: Text('${app.watchlist.length} saved items', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : () => _confirmClear('Clear Library?', 'This removes saved Library items for $p.', () async { await app.clearWatchlist(); }, 'Library cleared.')),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.favorite_border_rounded), title: const Text('Clear liked items', style: TextStyle(fontSize: 14)), subtitle: Text('${app.liked.length} liked items', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : () => _confirmClear('Clear liked items?', 'This removes liked items for $p.', () async { await app.clearLiked(); }, 'Liked items cleared.')),
+        ]),
+      ),
+      _SectionCard(
+        title: 'Backup',
+        child: Column(children: [
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.upload_file_outlined), title: const Text('Export backup', style: TextStyle(fontSize: 14)), subtitle: Text('Save history, Library, Liked, progress, collections and local data as JSON.', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : _exportBackup),
+          ListTile(contentPadding: EdgeInsets.zero, leading: const Icon(Icons.download_for_offline_outlined), title: const Text('Import backup', style: TextStyle(fontSize: 14)), subtitle: Text('Restore from a previously exported Streamix backup JSON.', style: subtitle), trailing: const Icon(Icons.chevron_right), onTap: _clearing ? null : _importBackup),
+        ]),
+      ),
+    ]);
   }
 }
 

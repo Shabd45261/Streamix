@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 import 'package:url_launcher/url_launcher.dart';
 
 import '../app_version.dart';
+import 'app_http.dart';
 
 /// Outcome of a single update check.
 enum UpdateStatus { available, upToDate, failed }
@@ -44,13 +45,14 @@ class UpdateService {
     final isWindows = windows ?? Platform.isWindows;
     final repository = isWindows ? pcRepo : androidRepo;
     final c = client ?? http.Client();
+    final httpClient = AppHttp(client: c);
     try {
-      final res = await c
-          .get(
-            Uri.parse('https://api.github.com/repos/$repository/releases/latest'),
-            headers: {'Accept': 'application/vnd.github+json', 'User-Agent': kAppUserAgent},
-          )
-          .timeout(const Duration(seconds: 10));
+      final res = await httpClient.get(
+        Uri.parse('https://api.github.com/repos/$repository/releases/latest'),
+        headers: const {'Accept': 'application/vnd.github+json'},
+        timeout: const Duration(seconds: 10),
+        retries: 1,
+      );
       if (res.statusCode != 200) return const UpdateCheck.failed();
       final data = json.decode(res.body);
       if (data is! Map) return const UpdateCheck.failed();
@@ -59,23 +61,37 @@ class UpdateService {
       if (version.isEmpty) return const UpdateCheck.failed();
       if (compareVersions(version, currentVersion) <= 0) return const UpdateCheck.upToDate();
 
+      final assets = (data['assets'] as List? ?? const []).whereType<Map>().toList(growable: false);
       final page = (data['html_url'] ?? 'https://github.com/$repository/releases').toString();
-      final url = pickAssetUrl(
-            (data['assets'] as List? ?? const []).whereType<Map>().toList(growable: false),
-            isWindows: isWindows,
-          ) ??
-          page;
+      final url = pickAssetUrl(assets, isWindows: isWindows) ?? page;
+      final checksum = pickChecksumUrl(assets, isWindows: isWindows);
       return UpdateCheck.available(UpdateInfo(
         version: version,
         tag: tag,
         url: url,
         notes: (data['body'] ?? '').toString().trim(),
+        checksumUrl: checksum,
       ));
     } catch (_) {
       return const UpdateCheck.failed();
     } finally {
+      // AppHttp doesn't own external clients; close only when we created it.
       if (client == null) c.close();
     }
+  }
+
+  /// Picks the best checksum/metadata asset for the selected platform.
+  static String? pickChecksumUrl(List<Map> assets, {required bool isWindows}) {
+    for (final a in assets) {
+      final name = (a['name'] ?? '').toString().toLowerCase().trim();
+      final download = (a['browser_download_url'] ?? '').toString();
+      if (download.isEmpty) continue;
+      if (name.endsWith('.sha256') || name.endsWith('.sha256.txt') || name == 'checksums.txt') {
+        if (isWindows && (name.contains('windows') || name.contains('setup') || name == 'checksums.txt')) return download;
+        if (!isWindows && (name.contains('apk') || name.contains('android') || name == 'checksums.txt')) return download;
+      }
+    }
+    return null;
   }
 
   /// Picks the best download among release assets.
@@ -176,6 +192,11 @@ class UpdateService {
           ]),
         ),
         actions: [
+          if (info.checksumUrl != null)
+            TextButton(
+              onPressed: () => launchUrl(Uri.parse(info.checksumUrl!), mode: LaunchMode.externalApplication),
+              child: const Text('Checksum'),
+            ),
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Later')),
           FilledButton(
             onPressed: () {
@@ -213,5 +234,6 @@ class UpdateInfo {
   final String tag;
   final String url;
   final String notes;
-  const UpdateInfo({required this.version, required this.tag, required this.url, required this.notes});
+  final String? checksumUrl;
+  const UpdateInfo({required this.version, required this.tag, required this.url, required this.notes, this.checksumUrl});
 }
